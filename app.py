@@ -7,7 +7,9 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import json
 import os
+import re
 import io
+import math
 import time
 import base64
 import urllib.request
@@ -47,21 +49,64 @@ STATE_FILE = f"alert_state{USER_SUFFIX}.json"
 DATA_FILE = f"watchlists{USER_SUFFIX}.json"
 POSITIONS_FILE = f"positions{USER_SUFFIX}.json"
 LEDGER_FILE = f"trade_ledger{USER_SUFFIX}.json"
+OPTIONS_RADAR_FILE = f"options_radar{USER_SUFFIX}.json"
+OPTIONS_POSITIONS_FILE = f"options_positions{USER_SUFFIX}.json"
+OPTIONS_LEDGER_FILE = f"options_ledger{USER_SUFFIX}.json"
 SETTINGS_FILE = f"settings{USER_SUFFIX}.json"
 UI_STATE_FILE = f"ui_state{USER_SUFFIX}.json"
-GITHUB_REPO = "lingpesos-web/quality-momentum"
+USER_QUERY_PREFIX = f"?user={urllib.parse.quote(ACTIVE_USER)}&" if ACTIVE_USER else "?"
+VALID_NAV_TABS = [
+  "Dashboard",
+  "Active Positions",
+  "Options",
+  "Live Real-Time Quotes",
+  "Screener",
+  "Watchlist",
+  "Precious Metals, Crypto & Currency",
+  "News & Earnings",
+  "Settings"
+]
+
+def get_target_repo():
+  try:
+    if "TARGET_REPO" in st.secrets:
+      val = str(st.secrets["TARGET_REPO"]).strip()
+      if val:
+        return val
+  except Exception:
+    pass
+  return os.environ.get("TARGET_REPO", "lingpesos-web/quality-momentum-friends").strip()
+
+def get_github_token():
+  try:
+    if "GITHUB_TOKEN" in st.secrets:
+      return str(st.secrets["GITHUB_TOKEN"]).strip()
+  except Exception:
+    pass
+  return os.environ.get("GITHUB_TOKEN", "").strip()
+
+GITHUB_REPO = get_target_repo()
 GITHUB_BRANCH = "main"
 
-def load_json(filepath, default):
-  if os.path.exists(filepath):
-    try:
-      with open(filepath, "r") as f:
-        data = json.load(f)
-        if isinstance(data, dict) or isinstance(data, list):
-          return data
-    except Exception:
-      pass
-  return default
+@st.cache_data(ttl=120, show_spinner=False)
+def _fetch_json_from_github_cached(target_repo, filename, branch):
+  token = get_github_token()
+  api_url = f"https://api.github.com/repos/{target_repo}/contents/{urllib.parse.quote(filename)}?ref={urllib.parse.quote(branch)}"
+  headers = {"Accept": "application/vnd.github.v3+json", "User-Agent": "Quality-Momentum-Cockpit"}
+  if token:
+    headers["Authorization"] = f"token {token}"
+  try:
+    with urllib.request.urlopen(urllib.request.Request(api_url, headers=headers), timeout=6) as resp:
+      payload = json.loads(resp.read().decode("utf-8"))
+      content_b64 = payload.get("content", "")
+      if content_b64:
+        raw_str = base64.b64decode(content_b64).decode("utf-8")
+        parsed = json.loads(raw_str)
+        if isinstance(parsed, (dict, list)):
+          return parsed
+  except Exception:
+    pass
+  return None
 
 def save_json(filepath, data):
   try:
@@ -69,6 +114,21 @@ def save_json(filepath, data):
       json.dump(data, f, indent=2)
   except Exception:
     pass
+
+def load_json(filepath, default):
+  if os.path.exists(filepath):
+    try:
+      with open(filepath, "r") as f:
+        data = json.load(f)
+        if isinstance(data, (dict, list)):
+          return data
+    except Exception:
+      pass
+  gh_data = _fetch_json_from_github_cached(get_target_repo(), filepath, GITHUB_BRANCH)
+  if isinstance(gh_data, (dict, list)):
+    save_json(filepath, gh_data)
+    return json.loads(json.dumps(gh_data))
+  return json.loads(json.dumps(default))
 DEFAULT_UI_STATE = {
   "nav_radio": "Dashboard",
   "wl_folder": "Active Portfolio",
@@ -80,7 +140,8 @@ DEFAULT_UI_STATE = {
 saved_ui = load_json(UI_STATE_FILE, DEFAULT_UI_STATE)
 if not isinstance(saved_ui, dict):
   saved_ui = dict(DEFAULT_UI_STATE)
-
+if saved_ui.get("nav_radio") not in VALID_NAV_TABS:
+  saved_ui["nav_radio"] = "Dashboard"
 # --- INITIALIZE SESSION STATE & URL ROUTING (PERSISTS ACROSS BACK BUTTON & IPAD APP SWITCHING) ---
 for k, v in [
   ("inspect_symbol", None),
@@ -93,8 +154,9 @@ for k, v in [
   ("screener_title", saved_ui.get("screener_title", None)),
   ("wl_preset_filter", saved_ui.get("wl_preset_filter", "ALL")),
   ("last_good_data", {}),
-  ("chat_messages", []),
-  ("sds_videos", [])
+  ("live_sort_sel", "Rank: Action Signal (Buy First)"),
+  ("live_refresh_sel", "Auto: 60s"),
+  ("live_edit_mode", False)
 ]:
   if k not in st.session_state:
     st.session_state[k] = v
@@ -195,37 +257,28 @@ def send_ntfy_alert(message, title="Daily Portfolio Briefing"):
 # --- CUSTOM CSS: MANUS EDITORIAL THEME + LARGE-FONT 2-COLUMN LIVE BOARD ---
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,600;1,6..72,400&family=Inter:wght@400;500;600;700;800&display=swap');.stApp{background-color:#fbf9f4 !important;color:#1a1a1a !important;font-family:'Inter', sans-serif;}[data-testid="stSidebar"]{background-color:#0f291e !important;border-right:1px solid #1c3d2f;}[data-testid="stSidebar"] *{color:#e2e8f0 !important;}[data-testid="stSidebar"] .stRadio div[role="radiogroup"] > label{padding:8px 12px;border-radius:6px;margin-bottom:4px;transition:all 0.2s;}[data-testid="stSidebar"] .stRadio div[role="radiogroup"] > label:hover{background-color:#183d2e;}h1, h2, h3{font-family:'Newsreader', Georgia, serif !important;font-weight:600 !important;color:#0f291e !important;}.macro-container{display:flex;flex-wrap:nowrap;gap:8px;overflow-x:auto;padding-bottom:8px;margin-bottom:12px;}.macro-card{flex:1 1 0px;min-width:105px;background:#ffffff;border:1px solid #e7e2d9;border-radius:8px;padding:8px 6px;text-align:center;box-shadow:0 1px 2px rgba(0,0,0,0.02);}.macro-title{font-size:0.68rem;color:#71717a;text-transform:uppercase;font-weight:700;letter-spacing:0.04em;white-space:nowrap;}.macro-price{font-size:0.88rem;font-weight:700;color:#18181b;margin:2px 0;white-space:nowrap;}.tick-pos{color:#15803d;font-size:0.72rem;font-weight:600;white-space:nowrap;}.tick-neg{color:#b91c1c;font-size:0.72rem;font-weight:600;white-space:nowrap;}.stock-card{background:#ffffff;border:1px solid #e7e2d9;border-radius:10px;padding:16px;margin-bottom:14px;box-shadow:0 1px 4px rgba(0,0,0,0.03);}.ticker-link{font-size:1.25rem;font-weight:700;color:#0f291e !important;text-decoration:none !important;border-bottom:2px solid #c5a059;padding-bottom:1px;}.ticker-link:hover{color:#15803d !important;border-bottom-color:#15803d;background-color:#f0fdf4;border-radius:4px;padding:2px 6px;}.hero-ticker-link{font-size:1.85rem;font-weight:700;color:#ffffff !important;text-decoration:none !important;border-bottom:2px dashed #c5a059;padding-bottom:2px;}.badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:0.68rem;font-weight:600;text-transform:uppercase;}.badge-breakout{background:#dcfce7;color:#15803d;}.badge-trend{background:#dbeafe;color:#1d4ed8;}.badge-candidate{background:#fef9c3;color:#a16207;}.badge-caution{background:#fee2e2;color:#b91c1c;}.badge-tct-buy{background:#15803d;color:#ffffff;}.badge-tct-watch{background:#fef08a;color:#854d0e;border:1px solid #fde047;}.badge-tct-sell{background:#b91c1c;color:#ffffff;}.badge-rs-lead{background:#ecfdf5;color:#047857;border:1px solid #a7f3d0;}.badge-rs-lag{background:#f4f4f5;color:#71717a;}.badge-earn-warn{background:#ffedd5;color:#c2410c;border:1px solid #fdba74;font-weight:700;}.pill{display:inline-flex;align-items:center;background:#e9e4db;color:#0f291e !important;text-decoration:none !important;padding:4px 10px;border-radius:14px;font-size:0.8rem;font-weight:600;margin-right:6px;margin-bottom:6px;}.pill:hover{background:#d6cfc2;}.scroll-news-box{max-height:540px;overflow-y:auto;padding-right:6px;}.ticker-news-badge{background:#dcfce7;color:#15803d;padding:2px 6px;border-radius:4px;font-weight:700;font-size:0.7rem;margin-right:6px;}.age-badge{background:#f1f5f9;color:#334155;padding:2px 6px;border-radius:4px;font-weight:600;font-size:0.68rem;margin-left:6px;}.trade-ticket{background:#f8f6f0;border:1px solid #e2ddd2;border-radius:8px;padding:10px 12px;margin-top:10px;font-size:0.80rem;}/* LARGE-FONT 2-COLUMN LIVE WATCHBOARD TABLE */
+@import url('https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,600;1,6..72,400&family=Inter:wght@400;500;600;700;800&display=swap');.stApp{background-color:#fbf9f4 !important;color:#1a1a1a !important;font-family:'Inter', sans-serif;}[data-testid="stSidebar"]{background-color:#0f291e !important;border-right:1px solid #1c3d2f;}[data-testid="stSidebar"] *{color:#e2e8f0 !important;}[data-testid="stSidebar"] .stRadio div[role="radiogroup"] > label{padding:8px 12px;border-radius:6px;margin-bottom:4px;transition:all 0.2s;}[data-testid="stSidebar"] .stRadio div[role="radiogroup"] > label:hover{background-color:#183d2e;}h1, h2, h3{font-family:'Newsreader', Georgia, serif !important;font-weight:600 !important;color:#0f291e !important;}.macro-container{display:flex;flex-wrap:nowrap;gap:5px;overflow-x:auto;padding-bottom:2px;margin-bottom:6px;width:100%;}.macro-card{flex:1 1 0px;min-width:82px;background:#ffffff;border:1px solid #e7e2d9;border-radius:7px;padding:5px 4px;text-align:center;box-shadow:0 1px 2px rgba(0,0,0,0.02);line-height:1.22;}.macro-title{font-size:0.68rem;color:#71717a;text-transform:uppercase;font-weight:700;letter-spacing:0.02em;white-space:nowrap;}.macro-price{font-size:0.92rem;font-weight:800;color:#18181b;margin:2px 0;white-space:nowrap;font-variant-numeric:tabular-nums;}.tick-pos{color:#15803d;font-size:0.72rem;font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums;}.tick-neg{color:#b91c1c;font-size:0.72rem;font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums;}.stock-card{background:#ffffff;border:1px solid #e7e2d9;border-radius:10px;padding:16px;margin-bottom:14px;box-shadow:0 1px 4px rgba(0,0,0,0.03);}.ticker-link{font-size:1.25rem;font-weight:700;color:#0f291e !important;text-decoration:none !important;border-bottom:2px solid #c5a059;padding-bottom:1px;}.ticker-link:hover{color:#15803d !important;border-bottom-color:#15803d;background-color:#f0fdf4;border-radius:4px;padding:2px 6px;}.hero-ticker-link{font-size:1.85rem;font-weight:700;color:#ffffff !important;text-decoration:none !important;border-bottom:2px dashed #c5a059;padding-bottom:2px;}.badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:0.68rem;font-weight:600;text-transform:uppercase;}.badge-breakout{background:#dcfce7;color:#15803d;}.badge-trend{background:#dbeafe;color:#1d4ed8;}.badge-candidate{background:#fef9c3;color:#a16207;}.badge-caution{background:#fee2e2;color:#b91c1c;}.badge-tct-buy{background:#15803d;color:#ffffff;}.badge-tct-watch{background:#fef08a;color:#854d0e;border:1px solid #fde047;}.badge-tct-sell{background:#b91c1c;color:#ffffff;}.badge-rs-lead{background:#ecfdf5;color:#047857;border:1px solid #a7f3d0;}.badge-rs-lag{background:#f4f4f5;color:#71717a;}.badge-earn-warn{background:#ffedd5;color:#c2410c;border:1px solid #fdba74;font-weight:700;}.pill{display:inline-flex;align-items:center;background:#e9e4db;color:#0f291e !important;text-decoration:none !important;padding:4px 10px;border-radius:14px;font-size:0.8rem;font-weight:600;margin-right:6px;margin-bottom:6px;}.pill:hover{background:#d6cfc2;}.scroll-news-box{max-height:540px;overflow-y:auto;padding-right:6px;}.ticker-news-badge{background:#dcfce7;color:#15803d;padding:2px 6px;border-radius:4px;font-weight:700;font-size:0.7rem;margin-right:6px;}.age-badge{background:#f1f5f9;color:#334155;padding:2px 6px;border-radius:4px;font-weight:600;font-size:0.68rem;margin-left:6px;}.trade-ticket{background:#f8f6f0;border:1px solid #e2ddd2;border-radius:8px;padding:10px 12px;margin-top:10px;font-size:0.80rem;}/* LARGE-FONT 2-COLUMN LIVE WATCHBOARD TABLE */
 .live-board-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;width:100%;margin-top:4px;}@media (max-width:900px){.live-board-grid{grid-template-columns:1fr;}}.live-quote-table{width:100%;border-collapse:collapse;background:#ffffff;border:1px solid #d4cec3;border-radius:6px;overflow:hidden;font-size:1.12rem;table-layout:auto;}.live-quote-table thead th{background:#0f291e;color:#f4efe6;font-weight:700;font-size:0.82rem;text-transform:uppercase;letter-spacing:0.02em;padding:6px 5px;text-align:right;white-space:nowrap;}.live-quote-table thead th:nth-child(1), .live-quote-table thead th:nth-child(2){text-align:left;}.live-quote-table tbody tr{border-bottom:1px solid #eae5dc;line-height:1.25;}.live-quote-table tbody tr:nth-child(even){background-color:#faf8f5;}.live-quote-table tbody tr:hover{background-color:#ecfdf5;}.live-quote-table td{padding:5px 5px;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;}.live-quote-table td:nth-child(1){text-align:left;font-size:0.92rem;font-weight:700;padding-left:6px;padding-right:4px;}.live-quote-table td:nth-child(2){text-align:left;font-weight:800;padding-left:4px;padding-right:4px;}.rt-sym-link{color:#0f291e !important;text-decoration:none !important;font-weight:800;font-size:1.18rem;border-bottom:2px solid #c5a059;}.rt-sym-link:hover{color:#15803d !important;background:#dcfce7;padding:1px 4px;border-radius:3px;}.rt-price-link{text-decoration:none !important;font-weight:800;border-bottom:1px dashed rgba(15,41,30,0.35);padding-bottom:1px;}.rt-price-link:hover{background:#dcfce7;padding:1px 4px;border-radius:3px;}[data-testid="InputInstructions"]{display:none !important;}[data-testid="stToolbarActions"],[data-testid="stActionButtonIcon"],[data-testid="stHeaderActionElements"],[data-testid="manage-app-button"],[data-testid="stMainMenu"],.stDeployButton,.stAppDeployButton,header a[href*="github.com"],div[class*="viewerBadge"],a[class*="viewerBadge"],div[class*="StatusWidget"]{display:none !important;visibility:hidden !important;}</style>
 """, unsafe_allow_html=True)
 
 # --- WATCHLISTS & GITHUB AUTO-SYNC ---
 DEFAULT_WATCHLISTS = {
   "Active Portfolio": [
-    "SLV", "VRT", "COHR", "SKHY", "SNDK", "MU", "DRAM", "HOOD", "SOFI",
-    "PLTR", "GLW", "LRCX", "MRVL", "CLS", "CRCL", "LITE", "ADPT", "SPCX",
-    "STX", "WDC", "TEM", "IREN", "CBRS", "CDE", "SOXL", "IONQ", "QUBT",
-    "AMD", "APP", "COIN", "MSTR", "CRDO", "NVDA"
+    "NVDA", "MSFT", "AAPL", "AMZN", "GOOGL", "META", "AVGO", "AMD", "PLTR", "TSLA"
   ],
-  "Opportunity Radar": ["PLTR", "MU", "HOOD", "LRCX", "SOFI", "MRVL", "AVGO", "COST"],
-  "Special Case Stocks": ["COIN", "MSTR", "SOXL", "IONQ"],
+  "Opportunity Radar": ["AVGO", "AMD", "PLTR", "MU", "NFLX", "COST", "WMT", "LLY"],
+  "Options Radar": ["NVDA", "MSFT", "AAPL", "AMZN", "META", "AMD", "PLTR", "TSLA"],
+  "Special Case Stocks": ["COIN", "MSTR", "GLD", "SLV"],
   "Active Positions": []
 }
-
-def get_github_token():
-  try:
-    if "GITHUB_TOKEN" in st.secrets:
-      return str(st.secrets["GITHUB_TOKEN"]).strip()
-  except Exception:
-    pass
-  return os.environ.get("GITHUB_TOKEN", "").strip()
 
 def sync_file_to_github(data, filename):
   save_json(filename, data)
   token = get_github_token()
+  target_repo = get_target_repo()
   if not token:
     return False, f"Saved locally (Add GITHUB_TOKEN in Streamlit Secrets for permanent cloud sync of {filename})."
-  api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{filename}"
+  api_url = f"https://api.github.com/repos/{target_repo}/contents/{filename}"
   headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github.v3+json", "User-Agent": "Quality-Momentum-Cockpit"}
   try:
     sha = None
@@ -256,6 +309,12 @@ positions = load_json(POSITIONS_FILE, [])
 trade_ledger = load_json(LEDGER_FILE, [])
 if not isinstance(trade_ledger, list):
   trade_ledger = []
+options_positions = load_json(OPTIONS_POSITIONS_FILE, [])
+if not isinstance(options_positions, list):
+  options_positions = []
+options_ledger = load_json(OPTIONS_LEDGER_FILE, [])
+if not isinstance(options_ledger, list):
+  options_ledger = []
 
 def get_all_monitored_tickers():
   combined = []
@@ -263,17 +322,18 @@ def get_all_monitored_tickers():
     if isinstance(folder_syms, list):
       combined.extend([str(s).strip().upper() for s in folder_syms if str(s).strip()])
   return list(dict.fromkeys(combined))
-DEFAULT_NTFY_TOPIC = "2026_USstockspicks" if not ACTIVE_USER else f"stocks_{ACTIVE_USER}"
+DEFAULT_NTFY_TOPIC = f"stocks_{ACTIVE_USER}" if ACTIVE_USER else ""
+DEFAULT_NOTIF_CHANNEL = "ntfy Push" if ACTIVE_USER else "Disabled (In-App Toast Only)"
 settings = load_json(SETTINGS_FILE, {
   "w_fund": 40, "w_tech": 40, "w_mom": 20, "account_size": 100000,
   "news_limit": 60, "max_news_age_hours": 72, "alert_breakout": True, "alert_support": True,
-  "notif_channel": "ntfy Push", "ntfy_topic": DEFAULT_NTFY_TOPIC,
+  "notif_channel": DEFAULT_NOTIF_CHANNEL, "ntfy_topic": DEFAULT_NTFY_TOPIC,
   "tg_bot_token": "", "tg_chat_id": ""
 })
 for k_s, v_s in [
   ("account_size", 100000), ("news_limit", 60), ("max_news_age_hours", 72),
   ("w_fund", 40), ("w_tech", 40), ("w_mom", 20),
-  ("notif_channel", "ntfy Push"), ("ntfy_topic", DEFAULT_NTFY_TOPIC),
+  ("notif_channel", DEFAULT_NOTIF_CHANNEL), ("ntfy_topic", DEFAULT_NTFY_TOPIC),
   ("tg_bot_token", ""), ("tg_chat_id", "")
 ]:
   if k_s not in settings:
@@ -387,7 +447,7 @@ def _safe_parallel_map(fn, items, max_workers=2):
   except Exception:
     return [fn(x) for x in items]
 
-@st.cache_data(ttl=600)
+@st.cache_data(ttl=600, show_spinner=False)
 def fetch_google_news_rss(query, max_items=60, max_age_hours=72):
   queries = [f"{query} when:3d", "S&P 500 Nasdaq stock market today when:3d", "Wall Street stocks earnings Federal Reserve when:3d", "US tech stocks semiconductors market news when:3d"]
   pool, seen_links, seen_titles = [], set(), set()
@@ -399,7 +459,7 @@ def fetch_google_news_rss(query, max_items=60, max_age_hours=72):
         seen_links.add(item["link"]); seen_titles.add(norm_t); pool.append(item)
   return sorted(pool, key=lambda x: x["timestamp"], reverse=True)[:max_items]
 
-@st.cache_data(ttl=600)
+@st.cache_data(ttl=600, show_spinner=False)
 def fetch_watchlist_news_pool(tickers, max_items=60, max_age_hours=72):
   if not tickers:
     return []
@@ -417,7 +477,7 @@ def fetch_watchlist_news_pool(tickers, max_items=60, max_age_hours=72):
         seen_links.add(item["link"]); seen_titles.add(norm_t); pool.append(item)
   return sorted(pool, key=lambda x: x["timestamp"], reverse=True)[:max_items]
 
-@st.cache_data(ttl=600)
+@st.cache_data(ttl=600, show_spinner=False)
 def fetch_metals_crypto_fx_news(max_items=50, max_age_hours=72):
   queries = [("gold silver copper prices commodities market when:3d", "METALS"), ("Bitcoin Ethereum Solana XRP crypto market when:3d", "CRYPTO"), ("US Dollar Index DXY USD JPY EUR USD forex when:3d", "FX/USD")]
   pool, seen_links, seen_titles = [], set(), set()
@@ -429,7 +489,7 @@ def fetch_metals_crypto_fx_news(max_items=50, max_age_hours=72):
         seen_links.add(item["link"]); seen_titles.add(norm_t); pool.append(item)
   return sorted(pool, key=lambda x: x["timestamp"], reverse=True)[:max_items]
 
-@st.cache_data(ttl=14400)
+@st.cache_data(ttl=14400, show_spinner=False)
 def fetch_upcoming_earnings_map(tickers):
   if not tickers:
     return {}
@@ -590,67 +650,73 @@ def analyze_six_playbooks(df, account_size=100000, spy_ret_63d=0.0, df_1h=None):
   if tct_valid_range and range_high and bos_level and tap3_price:
     playbook_name = "Playbook 1: TCT Bottom Box"
     playbook_cat = "TCT"
-    entry_ref = curr_close if curr_close >= bos_level else bos_level
+    entry_ref = float(bos_level)
     effective_stop = max(min(tap3_price - (0.5 * atr14_1h_est), entry_ref * 0.98), entry_ref * 0.93)
-    target_price = range_high
+    target_price = max(float(range_high), entry_ref + 2.0 * (entry_ref - effective_stop))
   elif is_stage2_higher_low:
     playbook_name = "Playbook 7: Stage 2 Higher Low"
     playbook_cat = "STAGE2_HL"
-    bos_level = max(float(high_arr[-2]), curr_close) if curr_close < prev_close else curr_close
-    entry_ref = curr_close
-    effective_stop = max(min(recent_pb_low - 0.35 * atr14_daily, sma150), curr_close * 0.935)
+    bos_level = max(float(high_arr[-2]) if n >= 2 else curr_close, curr_close) if curr_close < prev_close else curr_close
+    entry_ref = float(bos_level)
+    effective_stop = max(min(recent_pb_low - 0.35 * atr14_daily, sma150), entry_ref * 0.935)
     target_price = max(high_20d_curr * 1.03, entry_ref + 2.5 * (entry_ref - effective_stop))
   elif is_150ma_reversal_radar:
     playbook_name = "Playbook 8: 150-MA Reversal Radar"
     playbook_cat = "REVERSAL_150"
     bos_level = high_5d_prev if curr_close < high_5d_prev else curr_close
-    entry_ref = curr_close
-    effective_stop = max(sma150 - 0.5 * atr14_daily, curr_close * 0.93)
-    target_price = entry_ref + 2.5 * (entry_ref - effective_stop)
+    entry_ref = float(bos_level)
+    effective_stop = max(min(sma150 - 0.5 * atr14_daily, entry_ref * 0.975), entry_ref * 0.93)
+    target_price = max(high_20d_curr * 1.02, entry_ref + 2.5 * (entry_ref - effective_stop))
   elif is_20d_breakout:
     playbook_name = "Playbook 2: 20D Momentum Breakout"
     playbook_cat = "BREAKOUT"
-    bos_level = high_20d_prev
-    entry_ref = curr_close
-    effective_stop = max(min(ema20, curr_close - 1.5 * atr14_daily), curr_close * 0.94)
+    bos_level = curr_close if curr_close >= high_20d_prev else high_20d_prev
+    entry_ref = float(bos_level)
+    effective_stop = max(min(ema20, entry_ref - 1.5 * atr14_daily), entry_ref * 0.94)
     target_price = entry_ref + 2.5 * (entry_ref - effective_stop)
   elif is_gap_ignition:
     playbook_name = "Playbook 6: High-Vol Gap Ignition"
     playbook_cat = "BREAKOUT"
     bos_level = float(high_arr[-1]) if curr_close < high_arr[-1] else curr_close
-    entry_ref = curr_close
-    effective_stop = max(float(low_arr[-1]) - 0.2 * atr14_daily, curr_close * 0.94)
+    entry_ref = float(bos_level)
+    effective_stop = max(float(low_arr[-1]) - 0.2 * atr14_daily, entry_ref * 0.94)
     target_price = entry_ref + 2.5 * (entry_ref - effective_stop)
   elif is_squeeze_breakout:
     playbook_name = "Playbook 4: Volatility Squeeze Coil"
     playbook_cat = "SWING_PULLBACK"
-    bos_level = high_3d_prev
-    entry_ref = curr_close
-    effective_stop = max(low_3d - 0.3 * atr14_daily, curr_close * 0.95)
+    bos_level = curr_close if curr_close >= high_3d_prev else high_3d_prev
+    entry_ref = float(bos_level)
+    effective_stop = max(low_3d - 0.3 * atr14_daily, entry_ref * 0.95)
     target_price = entry_ref + 2.8 * (entry_ref - effective_stop)
   elif is_holy_grail_pullback:
     playbook_name = "Playbook 3: 20-EMA Pullback Swing"
     playbook_cat = "SWING_PULLBACK"
-    bos_level = max(float(high_arr[-2]), curr_close) if curr_close < prev_close else curr_close
-    entry_ref = curr_close
-    effective_stop = max(min(low_3d, ema20) - 0.5 * atr14_daily, curr_close * 0.95)
-    target_price = max(high_20d_prev, entry_ref + 2.4 * (entry_ref - effective_stop))
+    bos_level = max(float(high_arr[-2]) if n >= 2 else curr_close, curr_close) if curr_close < prev_close else curr_close
+    entry_ref = float(bos_level)
+    effective_stop = max(min(low_3d, ema20) - 0.5 * atr14_daily, entry_ref * 0.95)
+    target_price = max(high_20d_prev * 1.02, entry_ref + 2.4 * (entry_ref - effective_stop))
   elif is_rsi2_snapback:
     playbook_name = f"Playbook 5: RSI-2 Oversold Bounce (RSI2={rsi2:.0f})"
     playbook_cat = "OVERSOLD"
     bos_level = curr_close
-    entry_ref = curr_close
-    effective_stop = max(curr_close - 1.5 * atr14_daily, curr_close * 0.945)
+    entry_ref = float(bos_level)
+    effective_stop = max(entry_ref - 1.5 * atr14_daily, entry_ref * 0.945)
     target_price = max(ema20, entry_ref + 2.0 * (entry_ref - effective_stop))
   else:
     playbook_name = "Standard Trend Swing"
     bos_level = curr_close if curr_close >= high_5d_prev else high_5d_prev
-    entry_ref = curr_close if curr_close >= bos_level else bos_level
+    entry_ref = float(bos_level)
     effective_stop = max(min(entry_ref - 1.5 * atr14_daily, entry_ref * 0.978), entry_ref * 0.935)
     target_price = entry_ref + 2.5 * (entry_ref - effective_stop)
   risk_per_share = max(entry_ref - effective_stop, 0.0001)
   reward_per_share = max(target_price - entry_ref, 0.0)
   r_multiple = reward_per_share / risk_per_share
+  bos_2d = round(float(bos_level), 2)
+  tgt_2d = round(float(target_price), 2)
+  stp_2d = round(float(effective_stop), 2)
+  pot_reward = max(tgt_2d - bos_2d, 0.0)
+  pot_risk = max(bos_2d - stp_2d, 0.01)
+  potential_rr = int(((pot_reward / pot_risk) + 1e-9) * 100) / 100.0
   suggested_shares = max(1, int((account_size * 0.005) / risk_per_share))
   position_value = suggested_shares * entry_ref
   target_gain_pct = ((target_price - entry_ref) / entry_ref) * 100.0
@@ -698,6 +764,7 @@ def analyze_six_playbooks(df, account_size=100000, spy_ret_63d=0.0, df_1h=None):
     "TCT_Action": act, "TCT_Badge": badge, "TCT_Dot": dot, "TCT_Short_Sig": short_s, "TCT_Sig_Color": sig_clr,
     "TCT_Explain": expl, "TCT_Priority": prio, "BOS_Entry": entry_ref, "BOS_Level": bos_level,
     "Target_Price": target_price, "Stop_Price": effective_stop, "R_Multiple": r_multiple,
+    "Potential_RR": potential_rr, "Pot_Reward": pot_reward, "Pot_Risk": pot_risk,
     "Target_Pct": target_gain_pct, "Stop_Pct": stop_loss_pct, "Shares_05Pct": suggested_shares,
     "Pos_Value": position_value, "Dollar_Vol_M": dollar_vol_20 / 1e6, "RS_Diff": rs_diff,
     "RS_Leader": rs_leader, "RSI2": rsi2, "Paced_RVOL": paced_rvol, "Is_Oversold_Swing": is_rsi2_snapback,
@@ -806,11 +873,9 @@ def _extract_ticker_df(data, ticker, total_tickers):
     return data.xs(ticker, axis=1, level=1).copy()
   return pd.DataFrame()
 
-@st.cache_data(ttl=120)
-def fetch_batch_market_data(tickers, account_size=100000, refresh_bucket=0):
-  clean_tickers = [str(t).strip().upper() for t in tickers if str(t).strip()]
-  pos_tickers = [str(p["Ticker"]).strip().upper() for p in positions if str(p.get("Ticker")).strip()]
-  clean_tickers = list(dict.fromkeys(clean_tickers + pos_tickers))
+@st.cache_data(ttl=120, show_spinner=False)
+def _fetch_batch_market_data_cached(clean_tickers_tuple, account_size=100000, w_fund_pct=40, w_tech_pct=40, w_mom_pct=20, refresh_bucket=0):
+  clean_tickers = list(clean_tickers_tuple)
   if not clean_tickers:
     return {}
   download_list = list(dict.fromkeys(clean_tickers + ["^GSPC"]))
@@ -824,7 +889,7 @@ def fetch_batch_market_data(tickers, account_size=100000, refresh_bucket=0):
       except Exception:
         data_intraday = None
   except Exception:
-    return st.session_state.get("last_good_data", {})
+    return {}
   spy_ret_63d = 0.0
   try:
     spy_df = _extract_ticker_df(data, "^GSPC", len(download_list)).dropna(subset=["Close"])
@@ -832,13 +897,20 @@ def fetch_batch_market_data(tickers, account_size=100000, refresh_bucket=0):
       spy_ret_63d = ((float(spy_df["Close"].iloc[-1]) - float(spy_df["Close"].iloc[-64])) / float(spy_df["Close"].iloc[-64])) * 100.0
   except Exception:
     pass
-  w_fund, w_tech, w_mom = settings["w_fund"] / 100.0, settings["w_tech"] / 100.0, settings["w_mom"] / 100.0
+  w_fund, w_tech, w_mom = w_fund_pct / 100.0, w_tech_pct / 100.0, w_mom_pct / 100.0
   results = {}
   for t in clean_tickers:
     try:
       df = _extract_ticker_df(data, t, len(download_list))
+      if df is None or df.empty:
+        try:
+          df = yf.Ticker(t).history(period="1mo", interval="1d")
+        except Exception:
+          df = pd.DataFrame()
+      if df is None or df.empty:
+        continue
       df.dropna(subset=["Close", "High", "Low"], inplace=True)
-      if len(df) < 25:
+      if len(df) < 1:
         continue
       if data_intraday is not None:
         try:
@@ -873,16 +945,16 @@ def fetch_batch_market_data(tickers, account_size=100000, refresh_bucket=0):
       df["EMA150"] = df["Close"].ewm(span=150, adjust=False).mean()
       df["SMA150"] = df["Close"].rolling(150, min_periods=1).mean()
       df["EMA200"] = df["Close"].ewm(span=200, adjust=False).mean()
-      df["High20"] = df["High"].rolling(20).max()
-      df["High52"] = df["High"].rolling(252, min_periods=25).max()
-      df["Vol20"] = df["Volume"].fillna(0).rolling(20).mean()
-      df["BB_Mid"] = df["Close"].rolling(20).mean()
-      df["BB_Std"] = df["Close"].rolling(20).std()
+      df["High20"] = df["High"].rolling(20, min_periods=1).max()
+      df["High52"] = df["High"].rolling(252, min_periods=1).max()
+      df["Vol20"] = df["Volume"].fillna(0).rolling(20, min_periods=1).mean()
+      df["BB_Mid"] = df["Close"].rolling(20, min_periods=1).mean()
+      df["BB_Std"] = df["Close"].rolling(20, min_periods=1).std().fillna(0.0)
       df["BB_Upper"] = df["BB_Mid"] + (df["BB_Std"] * 2)
       df["BB_Lower"] = df["BB_Mid"] - (df["BB_Std"] * 2)
       delta = df["Close"].diff()
-      gain = delta.where(delta > 0, 0).rolling(14).mean()
-      loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
+      gain = delta.where(delta > 0, 0).rolling(14, min_periods=1).mean()
+      loss = (-delta.where(delta < 0, 0)).rolling(14, min_periods=1).mean()
       df["RSI"] = 100 - (100 / (1 + (gain / (loss + 1e-9))))
       rsi = float(df["RSI"].iloc[-1]) if not np.isnan(df["RSI"].iloc[-1]) else 50.0
       ema12 = df["Close"].ewm(span=12, adjust=False).mean()
@@ -931,31 +1003,59 @@ def fetch_batch_market_data(tickers, account_size=100000, refresh_bucket=0):
       results[t] = record
     except Exception:
       continue
-  if results:
-    st.session_state.last_good_data.update(results)
-    check_and_fire_live_ntfy(results)
-    check_and_fire_active_position_alerts(results)
-  else:
-    return {k: v for k, v in st.session_state.get("last_good_data", {}).items() if k in clean_tickers}
   return results
 
-@st.cache_data(ttl=180)
+def fetch_batch_market_data(tickers, account_size=100000, refresh_bucket=0):
+  clean_tickers = [str(t).strip().upper() for t in tickers if str(t).strip()]
+  pos_tickers = [str(p["Ticker"]).strip().upper() for p in positions if str(p.get("Ticker")).strip()]
+  clean_tickers = list(dict.fromkeys(clean_tickers + pos_tickers))
+  if not clean_tickers:
+    return {}
+  results = _fetch_batch_market_data_cached(
+    tuple(clean_tickers),
+    account_size=account_size,
+    w_fund_pct=int(settings.get("w_fund", 40)),
+    w_tech_pct=int(settings.get("w_tech", 40)),
+    w_mom_pct=int(settings.get("w_mom", 20)),
+    refresh_bucket=refresh_bucket
+  )
+  if results:
+    if "last_good_data" in st.session_state:
+      st.session_state.last_good_data.update(results)
+    check_and_fire_live_ntfy(results)
+    check_and_fire_active_position_alerts(results)
+    return results
+  return {k: v for k, v in st.session_state.get("last_good_data", {}).items() if k in clean_tickers}
+
+@st.cache_data(ttl=180, show_spinner=False)
+def _fetch_single_ticker_history_cached(sym, period="5y", interval="1d"):
+  try:
+    t = yf.Ticker(sym)
+    df = t.history(period=period, interval=interval)
+    if df is None or df.empty:
+      df = t.history(period="1mo", interval="1d")
+    if df is None or df.empty or len(df) < 1:
+      return None, None
+    try:
+      df_1h = t.history(period="1mo", interval="1h")
+    except Exception:
+      df_1h = None
+    return df, df_1h
+  except Exception:
+    return None, None
+
 def fetch_single_ticker_data(sym, account_size=100000, period="5y", interval="1d"):
   res = fetch_batch_market_data([sym], account_size=account_size)
   base_rec = res.get(sym) if sym in res else None
   if period == "1y" and interval == "1d" and base_rec is not None and "EMA150" in base_rec["History"].columns:
     return base_rec
+  df_raw, df_1h = _fetch_single_ticker_history_cached(sym, period=period, interval=interval)
+  if (df_raw is None or df_raw.empty or len(df_raw) < 1) and base_rec is not None:
+    return base_rec
+  if df_raw is None or df_raw.empty or len(df_raw) < 1:
+    return None
   try:
-    t = yf.Ticker(sym)
-    df = t.history(period=period, interval=interval)
-    if (df is None or df.empty or len(df) < 20) and base_rec is not None:
-      return base_rec
-    if df is None or df.empty or len(df) < 10:
-      return None
-    try:
-      df_1h = t.history(period="1mo", interval="1h")
-    except Exception:
-      df_1h = None
+    df = df_raw.copy()
     close = float(df["Close"].iloc[-1])
     prev_close = float(df["Close"].iloc[-2]) if len(df) >= 2 else close
     df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
@@ -963,13 +1063,13 @@ def fetch_single_ticker_data(sym, account_size=100000, period="5y", interval="1d
     df["EMA150"] = df["Close"].ewm(span=150, adjust=False).mean()
     df["SMA150"] = df["Close"].rolling(150, min_periods=1).mean()
     df["EMA200"] = df["Close"].ewm(span=200, adjust=False).mean()
-    df["Vol20"] = df["Volume"].fillna(0).rolling(20).mean()
-    df["BB_Mid"] = df["Close"].rolling(20).mean()
-    df["BB_Std"] = df["Close"].rolling(20).std()
+    df["Vol20"] = df["Volume"].fillna(0).rolling(20, min_periods=1).mean()
+    df["BB_Mid"] = df["Close"].rolling(20, min_periods=1).mean()
+    df["BB_Std"] = df["Close"].rolling(20, min_periods=1).std().fillna(0.0)
     df["BB_Upper"] = df["BB_Mid"] + (df["BB_Std"] * 2)
     df["BB_Lower"] = df["BB_Mid"] - (df["BB_Std"] * 2)
     delta = df["Close"].diff()
-    df["RSI"] = 100 - (100 / (1 + (delta.where(delta > 0, 0).rolling(14).mean() / ((-delta.where(delta < 0, 0)).rolling(14).mean() + 1e-9))))
+    df["RSI"] = 100 - (100 / (1 + (delta.where(delta > 0, 0).rolling(14, min_periods=1).mean() / ((-delta.where(delta < 0, 0)).rolling(14, min_periods=1).mean() + 1e-9))))
     df["MACD"] = df["Close"].ewm(span=12, adjust=False).mean() - df["Close"].ewm(span=26, adjust=False).mean()
     df["MACD_Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
     df["MACD_Hist"] = df["MACD"] - df["MACD_Signal"]
@@ -995,7 +1095,7 @@ def fetch_single_ticker_data(sym, account_size=100000, period="5y", interval="1d
   except Exception:
     return base_rec
 
-@st.cache_data(ttl=14400)
+@st.cache_data(ttl=14400, show_spinner=False)
 def fetch_ticker_fundamentals(ticker_symbol):
   data = {
     "Company Name": ticker_symbol, "Market Cap": "N/A", "Trailing P/E": "N/A",
@@ -1189,7 +1289,7 @@ def render_active_positions_manager(key_prefix="ap"):
       c_p1, c_p2, c_p3 = st.columns([1.5, 4.6, 1.9])
       with c_p1:
         st.markdown(
-          f"**<a href='?inspect={sym}' target='_self' class='ticker-link'>{sym}</a>**<br>"
+          f"**<a href='{USER_QUERY_PREFIX}inspect={sym}' target='_self' class='ticker-link'>{sym}</a>**<br>"
           f"<span style='font-size:1.35rem;font-weight:800;'>${live_price:,.2f}</span> "
           f"<span style='font-size:0.82rem;color:{clr_day};font-weight:700;'>({day_pct:+.2f}%)</span><br>"
           f"<span style='font-size:0.76rem;color:#64748b;'>Bought: {p.get('BuyDate', 'N/A')}</span>",
@@ -1442,197 +1542,1077 @@ def render_active_positions_manager(key_prefix="ap"):
   else:
     st.caption("No ledger entries found in the selected date range.")
 
-@st.cache_data(ttl=1800)
-def fetch_sds_latest_videos():
-  videos = []
-  rss_urls = [
-    "https://www.youtube.com/feeds/videos.xml?channel_id=UCf2d3_2b7236-m62N-P4c3Q",
-    "https://news.google.com/rss/search?q=%2290%E5%BE%8C%E5%89%B5%E6%A5%AD%E5%AE%B6%E6%8E%83%E5%9C%B0%E5%83%A7%22+site:youtube.com&hl=zh-HK&gl=HK&ceid=HK:zh-Hant"
-  ]
-  for u in rss_urls:
-    try:
-      req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
-      with urllib.request.urlopen(req, timeout=4.5) as resp:
-        raw_xml = resp.read()
-      root = ET.fromstring(raw_xml)
-      ns = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
-      entries = root.findall("atom:entry", ns)
-      for ent in entries[:8]:
-        t_el = ent.find("atom:title", ns)
-        l_el = ent.find("atom:link", ns)
-        p_el = ent.find("atom:published", ns)
-        if t_el is not None and t_el.text:
-          videos.append({
-            "title": t_el.text.strip(),
-            "link": l_el.attrib.get("href", "https://www.youtube.com/@sds.getrich") if l_el is not None else "https://www.youtube.com/@sds.getrich",
-            "date": p_el.text[:10] if p_el is not None and p_el.text else "Recent"
-          })
-      if videos:
-        break
-    except Exception:
-      continue
-  if not videos:
-    videos = [
-      {"date": "2026-10-18", "title": "23-Hour US Trading & Stablecoin (USDT/USDC) Liquidity Siphon from Asian Markets", "link": "https://www.youtube.com/watch?v=XdN4xVmSNJ0"},
-      {"date": "2026-08-16", "title": "Eurozone Crisis 2.0: Why Global Capital Is Fleeing Europe into US Treasuries & US Tech", "link": "https://www.youtube.com/watch?v=QzZPB7CLibw"},
-      {"date": "2026-07-12", "title": "AI Debt & Private Credit Bubble: CoreWeave, Oracle & How to Ride the Wave with Trailing Stops", "link": "https://www.youtube.com/watch?v=Jod__0savaQ"},
-      {"date": "2026-05-24", "title": "US Treasury Volatility & The Post-2008 Equity Melt-Up Playbook", "link": "https://www.youtube.com/watch?v=sJ-sz-QNbXc"}
-    ]
-  return videos
 
-def get_gemini_api_key():
-  try:
-    if "GEMINI_API_KEY" in st.secrets:
-      return str(st.secrets["GEMINI_API_KEY"]).strip()
-  except Exception:
-    pass
-  return os.environ.get("GEMINI_API_KEY", "").strip() or str(settings.get("gemini_api_key", "")).strip()
+# --- OPTIONS CHAIN, BLACK-SCHOLES GREEKS & DUAL-ENGINE SCANNER (LEAPS + SHORT-TERM BETS) ---
+def _norm_cdf(x):
+  return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
-def query_gemini_copilot(user_prompt, chat_history, portfolio_context):
-  api_key = get_gemini_api_key()
-  if not api_key:
-    return "Please enter your **Gemini API Key** in the box above (or add `GEMINI_API_KEY` to your Streamlit Secrets) to activate live AI chat."
-  url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-  sys_text = (
-    "You are the user's personal AI Macro & Trading Co-Pilot embedded inside their Quality Momentum & Stage 2 Cockpit. "
-    "Be direct, insightful, and practical. You have full knowledge of their live portfolio, watchlist signals, "
-    "the 6-Phase Fed Interest Rate Cycle (Bull 1 Stop Cutting -> Bull 2 First Hike -> Bull 3 Hike Pause/Expansion -> Bear 1 First Cut), "
-    "and the 3-month macro synthesis from @sds.getrich (1. AI capex & private-credit debt bubble in CoreWeave/Oracle; "
-    "2. Eurozone Crisis 2.0 driving capital flight into USD assets; 3. Dec 2026 23-hour US trading & USDT/USDC stablecoins "
-    "draining Asian liquidity into US stocks and T-bills; 4. Hit-and-run profit management: buying Stage 2 Higher Lows, "
-    "selling 50% at +15%, and trailing stops).\n\n"
-    f"LIVE DASHBOARD CONTEXT:\n{portfolio_context}"
-  )
-  contents = []
-  for msg in chat_history[-8:]:
-    role = "user" if msg["role"] == "user" else "model"
-    contents.append({"role": role, "parts": [{"text": msg["content"]}]})
-  contents.append({"role": "user", "parts": [{"text": user_prompt}]})
-  payload = {
-    "systemInstruction": {"parts": [{"text": sys_text}]},
-    "contents": contents,
-    "generationConfig": {"temperature": 0.4, "maxOutputTokens": 1200}
+def _bs_price_and_delta(S, K, T_years, r=0.045, sigma=0.40, opt_type="CALL"):
+  S = max(float(S), 0.01)
+  K = max(float(K), 0.01)
+  T = max(float(T_years), 1.0 / 365.0)
+  iv = float(sigma) if (sigma and not np.isnan(sigma) and float(sigma) > 0.05) else 0.40
+  iv = min(max(iv, 0.08), 3.00)
+  sqrt_T = math.sqrt(T)
+  d1 = (math.log(S / K) + (r + 0.5 * iv * iv) * T) / (iv * sqrt_T)
+  d2 = d1 - iv * sqrt_T
+  if str(opt_type).upper().startswith("P"):
+    delta = _norm_cdf(d1) - 1.0
+    theo = K * math.exp(-r * T) * _norm_cdf(-d2) - S * _norm_cdf(-d1)
+    intrinsic = max(K - S, 0.0)
+  else:
+    delta = _norm_cdf(d1)
+    theo = S * _norm_cdf(d1) - K * math.exp(-r * T) * _norm_cdf(d2)
+    intrinsic = max(S - K, 0.0)
+  return max(theo, intrinsic, 0.01), float(delta)
+
+def _extract_contract_mid_iv(row, S, K, T_years, opt_type="CALL"):
+  bid = float(row.get("bid", 0.0) or 0.0)
+  ask = float(row.get("ask", 0.0) or 0.0)
+  last_p = float(row.get("lastPrice", 0.0) or 0.0)
+  raw_iv = float(row.get("impliedVolatility", 0.0) or 0.0)
+  iv = raw_iv if (0.05 <= raw_iv <= 3.5) else 0.42
+  theo_now, delta_now = _bs_price_and_delta(S, K, T_years, r=0.045, sigma=iv, opt_type=opt_type)
+  if bid > 0 and ask > 0:
+    mid = 0.5 * (bid + ask)
+  elif last_p > 0:
+    mid = last_p
+  else:
+    mid = theo_now
+  intrinsic = max(S - K, 0.0) if str(opt_type).upper().startswith("C") else max(K - S, 0.0)
+  mid = max(mid, intrinsic, 0.05)
+  extrinsic = max(mid - intrinsic, 0.0)
+  vol = int(row.get("volume", 0) or 0) if not np.isnan(row.get("volume", 0) or 0) else 0
+  oi = int(row.get("openInterest", 0) or 0) if not np.isnan(row.get("openInterest", 0) or 0) else 0
+  return {
+    "Bid": round(bid, 2),
+    "Ask": round(ask, 2),
+    "Last": round(last_p, 2),
+    "Mid": round(mid, 2),
+    "IV_Pct": round(iv * 100.0, 1),
+    "IV_Raw": iv,
+    "Delta": round(delta_now, 3),
+    "Intrinsic": round(intrinsic, 2),
+    "Extrinsic": round(extrinsic, 2),
+    "Extrinsic_Pct": round((extrinsic / S) * 100.0, 2) if S > 0 else 0.0,
+    "Volume": vol,
+    "OpenInterest": oi
+  }
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_ticker_options_recommendations_cached(
+  sym, stock_price, prev_close, bos_level, target_price, stop_price,
+  ema20, ema50, sma150, playbook_name, tct_action, tct_prio, below_sma150
+):
+  out = {
+    "Symbol": sym,
+    "Stock_Price": stock_price,
+    "LEAPS_Call": None,
+    "Short_Call": None,
+    "Short_Put": None,
+    "Implied_Move_Pct": None,
+    "Expirations": [],
+    "Status": "OK"
   }
   try:
-    req = urllib.request.Request(
-      url,
-      data=json.dumps(payload).encode("utf-8"),
-      headers={"Content-Type": "application/json"},
-      method="POST"
-    )
-    with urllib.request.urlopen(req, timeout=25) as resp:
-      res_json = json.loads(resp.read().decode("utf-8"))
-      return res_json["candidates"][0]["content"]["parts"][0]["text"]
-  except Exception as e:
-    return f"Gemini API Error: {str(e)[:180]}"
+    tk = yf.Ticker(sym)
+    exp_list = list(tk.options or [])
+    if not exp_list:
+      out["Status"] = "No listed options chain found for this symbol."
+      return out
+    out["Expirations"] = exp_list
+    now_dt = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    exp_with_dte = []
+    for e_str in exp_list:
+      try:
+        dt_e = datetime.strptime(e_str, "%Y-%m-%d")
+        dte = (dt_e - now_dt).days
+        if dte >= 3:
+          exp_with_dte.append((dte, e_str))
+      except Exception:
+        continue
+    if not exp_with_dte:
+      out["Status"] = "No active future expirations available."
+      return out
 
-def render_ai_copilot_tab():
-  st.markdown("<h1>AI Macro & Trade Co-Pilot</h1>", unsafe_allow_html=True)
+    # --- 1. SELECT LEAPS EXPIRATION (>= 240 DTE preferred, else furthest available >= 150 DTE) ---
+    leaps_exps = [x for x in exp_with_dte if 250 <= x[0] <= 600]
+    if not leaps_exps:
+      leaps_exps = [x for x in exp_with_dte if x[0] >= 160]
+    if not leaps_exps:
+      leaps_exps = [exp_with_dte[-1]]
+    leaps_dte, leaps_exp_str = sorted(leaps_exps, key=lambda x: abs(x[0] - 330))[0]
+
+    try:
+      ch_leaps = tk.option_chain(leaps_exp_str)
+      calls_df = ch_leaps.calls.copy() if ch_leaps and ch_leaps.calls is not None else pd.DataFrame()
+      if not calls_df.empty:
+        T_leaps = max(leaps_dte / 365.0, 0.1)
+        best_leaps = None
+        best_leaps_score = -1e9
+        for _, r_c in calls_df.iterrows():
+          K = float(r_c.get("strike", 0.0) or 0.0)
+          if K <= stock_price * 0.35 or K >= stock_price * 0.96:
+            continue
+          m_info = _extract_contract_mid_iv(r_c, stock_price, K, T_leaps, "CALL")
+          d_val = m_info["Delta"]
+          if not (0.76 <= d_val <= 0.94):
+            continue
+          mid_px = m_info["Mid"]
+          # Project option value at Stock Target & Stock Stop (assuming 45 days elapsed)
+          T_rem = max((leaps_dte - 30) / 365.0, 0.15)
+          opt_at_tgt, _ = _bs_price_and_delta(target_price, K, T_rem, r=0.045, sigma=m_info["IV_Raw"], opt_type="CALL")
+          opt_at_stp, _ = _bs_price_and_delta(stop_price, K, max((leaps_dte - 10) / 365.0, 0.15), r=0.045, sigma=m_info["IV_Raw"], opt_type="CALL")
+          opt_reward = max(opt_at_tgt - mid_px, 0.01)
+          opt_risk = max(mid_px - opt_at_stp, mid_px * 0.08, 0.05)
+          opt_rr = round(opt_reward / opt_risk, 2)
+          lev_ratio = round((stock_price * d_val) / max(mid_px, 0.1), 2)
+          # Score closeness to 0.875 Delta (85-90% Delta sweet spot) + low extrinsic %
+          score_l = -abs(d_val - 0.875) * 100.0 - m_info["Extrinsic_Pct"] * 1.8 + min(opt_rr, 6.0) * 2.0
+          if score_l > best_leaps_score:
+            best_leaps_score = score_l
+            if not below_sma150 and tct_prio <= 2 and m_info["Extrinsic_Pct"] <= 8.0:
+              v_badge, v_text = "badge-tct-buy", "🟢 STRONG LEAPS BUY (Stage 2 + 85-90Δ)"
+            elif below_sma150:
+              v_badge, v_text = "badge-tct-sell", "🔴 AVOID LEAPS (Stock Below 150-MA)"
+            else:
+              v_badge, v_text = "badge-tct-watch", "🟡 WATCH FOR PULLBACK ENTRY"
+            best_leaps = {
+              "Symbol": sym,
+              "Type": "CALL",
+              "Bucket": "LEAPS Call (0.85–0.90 Δ)",
+              "Expiration": leaps_exp_str,
+              "DTE": leaps_dte,
+              "Strike": round(K, 2),
+              "Delta": d_val,
+              "Mid": mid_px,
+              "Bid": m_info["Bid"],
+              "Ask": m_info["Ask"],
+              "Contract_Cost": round(mid_px * 100.0, 0),
+              "Intrinsic": m_info["Intrinsic"],
+              "Extrinsic": m_info["Extrinsic"],
+              "Extrinsic_Pct": m_info["Extrinsic_Pct"],
+              "IV_Pct": m_info["IV_Pct"],
+              "Leverage": lev_ratio,
+              "BreakEven": round(K + mid_px, 2),
+              "BreakEven_Pct": round(((K + mid_px - stock_price) / stock_price) * 100.0, 2),
+              "Opt_Target_Px": round(opt_at_tgt, 2),
+              "Opt_Target_Pct": round(((opt_at_tgt - mid_px) / mid_px) * 100.0, 1),
+              "Opt_Stop_Px": round(opt_at_stp, 2),
+              "Opt_Stop_Pct": round(((opt_at_stp - mid_px) / mid_px) * 100.0, 1),
+              "Opt_RR": opt_rr,
+              "Verdict_Badge": v_badge,
+              "Verdict_Text": v_text
+            }
+        out["LEAPS_Call"] = best_leaps
+    except Exception:
+      pass
+
+    # --- 2. SELECT SHORT-TERM TACTICAL EXPIRATION (10 to 38 DTE preferred, else closest 5 to 60 DTE) ---
+    short_exps = [x for x in exp_with_dte if 10 <= x[0] <= 38]
+    if not short_exps:
+      short_exps = [x for x in exp_with_dte if 5 <= x[0] <= 60]
+    if not short_exps:
+      short_exps = [exp_with_dte[0]]
+    short_dte, short_exp_str = sorted(short_exps, key=lambda x: abs(x[0] - 21))[0]
+
+    try:
+      ch_short = tk.option_chain(short_exp_str)
+      s_calls = ch_short.calls.copy() if ch_short and ch_short.calls is not None else pd.DataFrame()
+      s_puts = ch_short.puts.copy() if ch_short and ch_short.puts is not None else pd.DataFrame()
+      T_short = max(short_dte / 365.0, 2.0 / 365.0)
+
+      # Calculate ATM Implied Move %
+      if not s_calls.empty and not s_puts.empty:
+        try:
+          atm_c_row = s_calls.iloc[(s_calls["strike"] - stock_price).abs().argsort()[:1]].iloc[0]
+          atm_p_row = s_puts.iloc[(s_puts["strike"] - stock_price).abs().argsort()[:1]].iloc[0]
+          c_m = _extract_contract_mid_iv(atm_c_row, stock_price, float(atm_c_row["strike"]), T_short, "CALL")["Mid"]
+          p_m = _extract_contract_mid_iv(atm_p_row, stock_price, float(atm_p_row["strike"]), T_short, "PUT")["Mid"]
+          out["Implied_Move_Pct"] = round(((c_m + p_m) / stock_price) * 100.0, 1)
+        except Exception:
+          pass
+
+      # Short-Term Tactical CALL (0.42 to 0.65 Delta — Dip-Buy / Premium Flush / Breakout)
+      if not s_calls.empty:
+        best_sc = None
+        best_sc_score = -1e9
+        for _, r_c in s_calls.iterrows():
+          K = float(r_c.get("strike", 0.0) or 0.0)
+          if K <= stock_price * 0.85 or K >= stock_price * 1.15:
+            continue
+          m_info = _extract_contract_mid_iv(r_c, stock_price, K, T_short, "CALL")
+          d_val = m_info["Delta"]
+          if not (0.35 <= d_val <= 0.68):
+            continue
+          mid_px = m_info["Mid"]
+          # Estimate yesterday's call price to detect sudden drop in call premium ("Premium Flush")
+          prev_theo, _ = _bs_price_and_delta(prev_close, K, (short_dte + 1) / 365.0, r=0.045, sigma=m_info["IV_Raw"], opt_type="CALL")
+          prem_chg_pct = ((mid_px - prev_theo) / max(prev_theo, 0.05)) * 100.0
+          # Project option value at Stock Target & Stock Stop
+          T_after = max((short_dte - 5) / 365.0, 2.0 / 365.0)
+          opt_at_tgt, _ = _bs_price_and_delta(target_price, K, T_after, r=0.045, sigma=m_info["IV_Raw"], opt_type="CALL")
+          opt_at_stp, _ = _bs_price_and_delta(stop_price, K, max((short_dte - 2) / 365.0, 2.0 / 365.0), r=0.045, sigma=m_info["IV_Raw"], opt_type="CALL")
+          # Ensure realistic stop (at least -35% on short-dated option if stock hits stop)
+          opt_at_stp = min(opt_at_stp, mid_px * 0.72)
+          opt_reward = max(opt_at_tgt - mid_px, 0.01)
+          opt_risk = max(mid_px - opt_at_stp, 0.05)
+          opt_rr = round(opt_reward / opt_risk, 2)
+          near_ema_support = (stock_price >= sma150) and (abs(stock_price - ema20) / ema20 <= 0.035 or abs(stock_price - ema50) / ema50 <= 0.035)
+          is_prem_flush = (not below_sma150) and (prem_chg_pct <= -8.0 or near_ema_support)
+          sc_score = -abs(d_val - 0.52) * 50.0 + min(opt_rr, 6.0) * 6.0 + (12.0 if is_prem_flush else 0.0)
+          if sc_score > best_sc_score:
+            best_sc_score = sc_score
+            if is_prem_flush and opt_rr >= 1.8:
+              tag_s = f"🔥 PREMIUM FLUSH CALL ({prem_chg_pct:+.0f}% Dip near Support)"
+              b_cls = "badge-tct-buy"
+            elif tct_prio == 0 and opt_rr >= 1.8:
+              tag_s = "🟢 BREAKOUT / SWING CALL TRIGGER"
+              b_cls = "badge-tct-buy"
+            else:
+              tag_s = "🟡 TACTICAL CALL SPECULATION"
+              b_cls = "badge-tct-watch"
+            best_sc = {
+              "Symbol": sym,
+              "Type": "CALL",
+              "Bucket": "Short-Term Call Bet",
+              "Expiration": short_exp_str,
+              "DTE": short_dte,
+              "Strike": round(K, 2),
+              "Delta": d_val,
+              "Mid": mid_px,
+              "Bid": m_info["Bid"],
+              "Ask": m_info["Ask"],
+              "Contract_Cost": round(mid_px * 100.0, 0),
+              "IV_Pct": m_info["IV_Pct"],
+              "Prem_Chg_Pct": round(prem_chg_pct, 1),
+              "Is_Premium_Flush": bool(is_prem_flush),
+              "BreakEven": round(K + mid_px, 2),
+              "Opt_Target_Px": round(opt_at_tgt, 2),
+              "Opt_Target_Pct": round(((opt_at_tgt - mid_px) / mid_px) * 100.0, 1),
+              "Opt_Stop_Px": round(opt_at_stp, 2),
+              "Opt_Stop_Pct": round(((opt_at_stp - mid_px) / mid_px) * 100.0, 1),
+              "Opt_RR": opt_rr,
+              "Verdict_Badge": b_cls,
+              "Verdict_Text": tag_s
+            }
+        out["Short_Call"] = best_sc
+
+      # Short-Term Tactical PUT (-0.42 to -0.65 Delta — Bearish Breakdown / Hedge)
+      if not s_puts.empty:
+        best_sp = None
+        best_sp_score = -1e9
+        # Bearish downside target: if stock broke below 50-EMA/150-SMA, target -10% drop; else -8%
+        bear_stock_tgt = min(stop_price * 0.94, stock_price * 0.90)
+        bear_stock_stp = max(ema20 * 1.015, stock_price * 1.035)
+        for _, r_p in s_puts.iterrows():
+          K = float(r_p.get("strike", 0.0) or 0.0)
+          if K <= stock_price * 0.85 or K >= stock_price * 1.12:
+            continue
+          m_info = _extract_contract_mid_iv(r_p, stock_price, K, T_short, "PUT")
+          abs_d = abs(m_info["Delta"])
+          if not (0.35 <= abs_d <= 0.68):
+            continue
+          mid_px = m_info["Mid"]
+          T_after = max((short_dte - 5) / 365.0, 2.0 / 365.0)
+          opt_at_tgt, _ = _bs_price_and_delta(bear_stock_tgt, K, T_after, r=0.045, sigma=m_info["IV_Raw"], opt_type="PUT")
+          opt_at_stp, _ = _bs_price_and_delta(bear_stock_stp, K, max((short_dte - 2) / 365.0, 2.0 / 365.0), r=0.045, sigma=m_info["IV_Raw"], opt_type="PUT")
+          opt_at_stp = min(opt_at_stp, mid_px * 0.70)
+          opt_reward = max(opt_at_tgt - mid_px, 0.01)
+          opt_risk = max(mid_px - opt_at_stp, 0.05)
+          opt_rr = round(opt_reward / opt_risk, 2)
+          is_bear_breakdown = bool(below_sma150 or stock_price < ema50)
+          sp_score = -abs(abs_d - 0.50) * 50.0 + min(opt_rr, 6.0) * 6.0 + (15.0 if is_bear_breakdown else 0.0)
+          if sp_score > best_sp_score:
+            best_sp_score = sp_score
+            if is_bear_breakdown:
+              p_tag = "🔴 BEARISH BREAKDOWN PUT (Below 50/150 MA)"
+              p_cls = "badge-tct-sell"
+            else:
+              p_tag = "🛡️ TACTICAL HEDGE / PULLBACK PUT"
+              p_cls = "badge-candidate"
+            best_sp = {
+              "Symbol": sym,
+              "Type": "PUT",
+              "Bucket": "Short-Term Put Bet",
+              "Expiration": short_exp_str,
+              "DTE": short_dte,
+              "Strike": round(K, 2),
+              "Delta": m_info["Delta"],
+              "Mid": mid_px,
+              "Bid": m_info["Bid"],
+              "Ask": m_info["Ask"],
+              "Contract_Cost": round(mid_px * 100.0, 0),
+              "IV_Pct": m_info["IV_Pct"],
+              "BreakEven": round(K - mid_px, 2),
+              "Bear_Stock_Target": round(bear_stock_tgt, 2),
+              "Bear_Stock_Stop": round(bear_stock_stp, 2),
+              "Opt_Target_Px": round(opt_at_tgt, 2),
+              "Opt_Target_Pct": round(((opt_at_tgt - mid_px) / mid_px) * 100.0, 1),
+              "Opt_Stop_Px": round(opt_at_stp, 2),
+              "Opt_Stop_Pct": round(((opt_at_stp - mid_px) / mid_px) * 100.0, 1),
+              "Opt_RR": opt_rr,
+              "Verdict_Badge": p_cls,
+              "Verdict_Text": p_tag
+            }
+        out["Short_Put"] = best_sp
+    except Exception:
+      pass
+  except Exception as e:
+    out["Status"] = f"Option chain lookup note: {str(e)[:60]}"
+  return out
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _fetch_live_option_contract_quote_cached(sym, exp_str, strike_val, opt_type, stock_price, refresh_bucket=0):
+  now_dt = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+  try:
+    dt_e = datetime.strptime(str(exp_str)[:10], "%Y-%m-%d")
+    dte = max(0, (dt_e - now_dt).days)
+  except Exception:
+    dte = 30
+  T_yrs = max(dte / 365.0, 1.0 / 365.0)
+  K = float(strike_val)
+  S = float(stock_price)
+  try:
+    tk = yf.Ticker(sym)
+    if str(exp_str)[:10] in (tk.options or []):
+      ch = tk.option_chain(str(exp_str)[:10])
+      df_side = ch.puts if str(opt_type).upper().startswith("P") else ch.calls
+      if df_side is not None and not df_side.empty:
+        sub = df_side.iloc[(df_side["strike"] - K).abs().argsort()[:1]]
+        if not sub.empty:
+          row = sub.iloc[0]
+          m_info = _extract_contract_mid_iv(row, S, float(row["strike"]), T_yrs, opt_type)
+          m_info["DTE"] = dte
+          return m_info
+  except Exception:
+    pass
+  theo_p, d_val = _bs_price_and_delta(S, K, T_yrs, r=0.045, sigma=0.42, opt_type=opt_type)
+  return {
+    "Bid": round(theo_p * 0.97, 2),
+    "Ask": round(theo_p * 1.03, 2),
+    "Last": round(theo_p, 2),
+    "Mid": round(theo_p, 2),
+    "IV_Pct": 42.0,
+    "Delta": round(d_val, 3),
+    "DTE": dte
+  }
+
+def log_options_ledger_entry(action_type, ticker, opt_type, exp_str, strike, contracts, buy_prem, sell_prem, pnl_dollar, pnl_pct, opt_stop, stock_stop, remarks, dt_str=None):
+  entry = {
+    "Date": dt_str or datetime.now().strftime("%Y-%m-%d"),
+    "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    "Action": action_type,
+    "Ticker": ticker,
+    "Option_Type": opt_type,
+    "Expiration": str(exp_str)[:10],
+    "Strike": round(float(strike), 2),
+    "Contracts": int(contracts),
+    "Buy_Premium": round(float(buy_prem), 2),
+    "Sell_Or_Live_Premium": round(float(sell_prem), 2) if sell_prem is not None else round(float(buy_prem), 2),
+    "Gain_Loss_USD": round(float(pnl_dollar), 2) if pnl_dollar is not None else 0.0,
+    "Gain_Loss_Pct": round(float(pnl_pct), 2) if pnl_pct is not None else 0.0,
+    "Option_Stop": round(float(opt_stop), 2) if opt_stop is not None else 0.0,
+    "Stock_Stop": round(float(stock_stop), 2) if stock_stop is not None else 0.0,
+    "Remarks": str(remarks or "").strip()
+  }
+  options_ledger.append(entry)
+  sync_file_to_github(options_ledger, OPTIONS_LEDGER_FILE)
+
+
+def render_options_cockpit_tab():
+  st.markdown("<h1>Options Cockpit: LEAPS (85–90Δ) & Tactical Short-Term Bets</h1>", unsafe_allow_html=True)
   st.markdown(
     '<div style="background:#0f291e;color:#f4efe6;padding:12px 16px;border-radius:10px;margin-bottom:14px;">'
     '<div style="font-size:0.75rem;color:#c5a059;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;">'
-    'INTEREST RATE CYCLE POSITION (BULL 1-2-3 / BEAR 1-2-3 FRAMEWORK)</div>'
-    '<div style="font-size:0.95rem;font-weight:700;margin-top:4px;">'
-    'Bull 1 (Stop Cutting: ON) Bull 2 (First HikeShakeout: OFF) '
-    '<span style="background:#15803d;color:#fff;padding:2px 8px;border-radius:4px;">'
-    'CURRENT: Late Bull 2 / Early Bull 3 (Hike Pause · Expansion Wave ON)</span> '
-    'Bear 1 (First Rate Cut: OFF)</div>'
-    '<div style="font-size:0.80rem;color:#cbd5e1;margin-top:6px;">'
-    '<b>Playbook Alignment:</b> Following the Sept 2026 hike and Oct 2026 Fed pause, the market is transitioning from Bull 2 digestion into the Bull 3 expansion wave. '
-    'Focus on <b>Stage 2 Higher Lows</b> in liquid US leaders & hard assets, scale out 50% on +15% surges, and trail stops above the 20-EMA.'
+    'DUAL-ENGINE OPTIONS STRATEGY · SINGLE-LEG CALLS & PUTS</div>'
+    '<div style="font-size:0.86rem;color:#cbd5e1;margin-top:4px;">'
+    '<b>1. Long Investment LEAPS Calls (9–18 Months Out · 0.85–0.90 Δ):</b> High-intrinsic stock replacement on Stage 2 leaders with low extrinsic time cost (&lt;7%) and ~2.5x–3x capital leverage.<br>'
+    '<b>2. Short-Term Tactical Bets (1–6 Weeks Out · 0.40–0.65 Δ):</b> High-R/R single-leg Calls on temporary news dips ("Premium Flush" near 20/50-EMA support, like MSFT) and single-leg Puts on Stage 4 breakdowns (like NVDA).'
     '</div></div>',
     unsafe_allow_html=True
   )
-  col_macro, col_chat = st.columns([1.15, 1.35])
-  with col_macro:
-    st.subheader("Sunday 8:30 PM HKT Macro Briefing")
-    if st.button("Refresh Latest Sunday Video Feed", use_container_width=True):
-      fetch_sds_latest_videos.clear()
-      st.rerun()
-    vids = fetch_sds_latest_videos()
-    for v in vids[:5]:
+
+  if "Options Radar" not in watchlists or not isinstance(watchlists["Options Radar"], list):
+    watchlists["Options Radar"] = ["NVDA", "MSFT", "AAPL", "AMZN", "META", "AMD", "PLTR", "TSLA"]
+
+  radar_syms = list(watchlists["Options Radar"])
+  pos_opt_syms = [str(p.get("Ticker", "")).strip().upper() for p in options_positions if p.get("Ticker")]
+  all_opt_syms = list(dict.fromkeys(radar_syms + pos_opt_syms))
+  stock_data_map = fetch_batch_market_data(all_opt_syms, account_size=settings["account_size"]) if all_opt_syms else {}
+  earnings_map = fetch_upcoming_earnings_map(all_opt_syms) if all_opt_syms else {}
+
+  # --- TOP TABS INSIDE OPTIONS COCKPIT ---
+  opt_tab1, opt_tab2 = st.tabs([
+    f"1. Option Chain Formula Scanner ({len(radar_syms)} Radar Stocks)",
+    f"2. My Active Options Portfolio & Ledger ({len(options_positions)} Open Contracts)"
+  ])
+
+  with opt_tab1:
+    rc1, rc2, rc3, rc4 = st.columns([2.2, 1.8, 1.4, 1.0])
+    opt_add_key = "opt_radar_add_in"
+    def _commit_opt_radar_add():
+      raw_s = st.session_state.get(opt_add_key, "").upper().strip()
+      if raw_s:
+        added_any = False
+        for tk in [x.strip() for x in raw_s.replace(",", " ").split() if x.strip()]:
+          if tk not in watchlists["Options Radar"]:
+            watchlists["Options Radar"].insert(0, tk)
+            added_any = True
+        if added_any:
+          sync_file_to_github(watchlists, DATA_FILE)
+          st.toast(f"Added {raw_s} to Options Radar!")
+        try:
+          st.session_state[opt_add_key] = ""
+        except Exception:
+          pass
+
+    with rc1:
+      st.text_input(
+        "Add Ticker to Options Radar",
+        placeholder="+ Add Ticker to Options Radar (e.g. MSFT, APP, NVDA)",
+        label_visibility="collapsed",
+        key=opt_add_key,
+        on_change=_commit_opt_radar_add
+      )
+    with rc2:
+      scan_strategy_mode = st.selectbox(
+        "Strategy View",
+        [
+          "Show Both: LEAPS Call (85–90Δ) + Short-Term Tactical Bet",
+          "Long Investment Only: LEAPS Calls (>9 Months · 0.85–0.90 Δ)",
+          "Short-Term Bets Only: Premium Flush Calls & Breakdown Puts (1–6 Wks)"
+        ],
+        index=0,
+        label_visibility="collapsed"
+      )
+    with rc3:
+      copy_from_folder = st.selectbox(
+        "Import from Watchlist",
+        ["+ Import from Folder..."] + [k for k in watchlists.keys() if k != "Options Radar"],
+        index=0,
+        label_visibility="collapsed"
+      )
+      if copy_from_folder != "+ Import from Folder...":
+        for s_imp in watchlists.get(copy_from_folder, [])[:12]:
+          if s_imp not in watchlists["Options Radar"]:
+            watchlists["Options Radar"].append(s_imp)
+        sync_file_to_github(watchlists, DATA_FILE)
+        st.rerun()
+    with rc4:
+      manage_radar_list = st.checkbox("Edit Radar List", value=False)
+
+    if manage_radar_list:
+      render_watchlist_reorder_panel("Options Radar", key_prefix="opt_rad")
+
+    if radar_syms:
+      pills_opt = "".join([f'<a href="{USER_QUERY_PREFIX}inspect={s}" target="_self" class="pill">{i+1}. {s}</a>' for i, s in enumerate(radar_syms)])
+      st.markdown(f"<div style='margin:4px 0 10px 0;'><b>Options Radar List:</b> {pills_opt}</div>", unsafe_allow_html=True)
+
+    # Custom Single-Ticker Deep Option Chain Explorer
+    with st.expander("Deep Single-Ticker Option Chain Explorer (Custom Expiration & Delta Filter)", expanded=False):
+      dc1, dc2, dc3, dc4 = st.columns([1.3, 1.3, 1.3, 1.5])
+      deep_sym = dc1.selectbox("Select Stock", radar_syms if radar_syms else ["NVDA"], key="deep_opt_sym")
+      deep_type = dc2.radio("Option Type", ["CALL", "PUT"], horizontal=True, key="deep_opt_type")
+      deep_dte_mode = dc3.selectbox("Expiration Window", ["LEAPS (240–600 DTE)", "Short-Term (5–45 DTE)", "Medium-Term (46–239 DTE)"], key="deep_opt_dte")
+      deep_delta_rng = dc4.slider("Target |Delta| Range", 0.15, 0.98, (0.80, 0.92) if deep_dte_mode.startswith("LEAPS") else (0.35, 0.65), 0.05, key="deep_opt_delta")
+      if deep_sym in stock_data_map:
+        sd = stock_data_map[deep_sym]
+        try:
+          tk_d = yf.Ticker(deep_sym)
+          all_exps = list(tk_d.options or [])
+          now_d = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+          valid_exps = []
+          for e_s in all_exps:
+            d_left = (datetime.strptime(e_s, "%Y-%m-%d") - now_d).days
+            if deep_dte_mode.startswith("LEAPS") and d_left >= 180:
+              valid_exps.append((d_left, e_s))
+            elif deep_dte_mode.startswith("Short-Term") and 3 <= d_left <= 55:
+              valid_exps.append((d_left, e_s))
+            elif deep_dte_mode.startswith("Medium-Term") and 45 <= d_left <= 240:
+              valid_exps.append((d_left, e_s))
+          if not valid_exps and all_exps:
+            valid_exps = [((datetime.strptime(e_s, "%Y-%m-%d") - now_d).days, e_s) for e_s in all_exps[:4]]
+          if valid_exps:
+            chosen_dte, chosen_exp = st.selectbox("Select Exact Expiration Date", valid_exps, format_func=lambda x: f"{x[1]} ({x[0]} DTE)", key="deep_exp_sel")
+            ch_d = tk_d.option_chain(chosen_exp)
+            df_s = ch_d.calls if deep_type == "CALL" else ch_d.puts
+            rows_deep = []
+            T_y = max(chosen_dte / 365.0, 1.0 / 365.0)
+            for _, rw in df_s.iterrows():
+              K_v = float(rw.get("strike", 0.0) or 0.0)
+              mi = _extract_contract_mid_iv(rw, sd["Price"], K_v, T_y, deep_type)
+              if deep_delta_rng[0] <= abs(mi["Delta"]) <= deep_delta_rng[1]:
+                be_px = K_v + mi["Mid"] if deep_type == "CALL" else K_v - mi["Mid"]
+                rows_deep.append({
+                  "Expiration": chosen_exp,
+                  "DTE": chosen_dte,
+                  "Type": deep_type,
+                  "Strike ($)": K_v,
+                  "Delta": mi["Delta"],
+                  "Mid ($)": mi["Mid"],
+                  "Bid ($)": mi["Bid"],
+                  "Ask ($)": mi["Ask"],
+                  "Cost / 1 Contract ($)": round(mi["Mid"] * 100.0, 0),
+                  "Extrinsic %": mi["Extrinsic_Pct"],
+                  "IV %": mi["IV_Pct"],
+                  "Break-Even ($)": round(be_px, 2),
+                  "Volume": mi["Volume"],
+                  "Open Interest": mi["OpenInterest"]
+                })
+            if rows_deep:
+              st.dataframe(pd.DataFrame(rows_deep), use_container_width=True, hide_index=True)
+            else:
+              st.caption("No strikes matched that exact Delta filter on this expiration—widen the Delta slider slightly.")
+        except Exception as e:
+          st.caption(f"Chain note: {str(e)[:80]}")
+
+    st.markdown("---")
+    # Render Formula Picks for each stock in Options Radar
+    for sym in radar_syms:
+      if sym not in stock_data_map:
+        continue
+      d = stock_data_map[sym]
+      prev_c = d["Price"] - d["Change"]
+      opt_rec = fetch_ticker_options_recommendations_cached(
+        sym, d["Price"], prev_c, d["BOS_Level"], d["Target_Price"], d["Stop_Price"],
+        d["EMA20_Val"], d["EMA50_Val"], d["SMA150_Val"], d["TCT_Model"], d["TCT_Action"],
+        d["TCT_Priority"], d.get("Below_SMA150", False)
+      )
+      earn_warn = ""
+      if sym in earnings_map:
+        d_left, dt_s = earnings_map[sym]
+        imp_m = f" · Priced-In Move: ±{opt_rec['Implied_Move_Pct']:.1f}%" if opt_rec.get("Implied_Move_Pct") else ""
+        earn_warn = f'<span class="badge badge-earn-warn" style="margin-left:8px;">⚡ EARNINGS IN {d_left}d ({dt_s}){imp_m}</span>'
+
+      arr_o = "▲ +" if d["Change"] >= 0 else "▼ -"
+      clr_o = "#15803d" if d["Change"] >= 0 else "#b91c1c"
       st.markdown(
-        f'<div style="background:white;border:1px solid #e7e2d9;border-radius:8px;padding:8px 12px;margin-bottom:6px;font-size:0.84rem;">'
-        f'<span class="age-badge" style="margin-left:0;margin-right:6px;">{v["date"]}</span>'
-        f'<a href="{v["link"]}" target="_blank" style="color:#0f291e;font-weight:700;text-decoration:none;">{v["title"]}</a></div>',
+        f'<div class="stock-card" style="padding:14px 18px;margin-bottom:14px;">'
+        f'<div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #eae5dc;padding-bottom:8px;margin-bottom:10px;">'
+        f'<div><a href="{USER_QUERY_PREFIX}inspect={sym}" target="_self" class="ticker-link">{sym}</a> '
+        f'<span style="font-size:1.25rem;font-weight:800;margin-left:8px;">${d["Price"]:,.2f}</span> '
+        f'<span style="color:{clr_o};font-weight:700;font-size:0.9rem;">{arr_o}${abs(d["Change"]):.2f} ({d["Change_Pct"]:+.2f}%)</span>'
+        f'<span class="badge {d["TCT_Badge"]}" style="margin-left:8px;">{d["TCT_Action"]}</span>{earn_warn}</div>'
+        f'<div style="font-size:0.80rem;color:#475569;"><b>{d["TCT_Model"]}</b> · Stock Trigger: <b>${d["BOS_Level"]:,.2f}</b> · Stock Target: <b style="color:#15803d;">${d["Target_Price"]:,.2f}</b> · Stock Stop: <b style="color:#b91c1c;">${d["Stop_Price"]:,.2f}</b></div>'
+        f'</div></div>',
         unsafe_allow_html=True
       )
-    st.markdown("#### 3-Month Macro Thesis Synthesis")
-    with st.expander("1. AI Capex & Private-Credit Debt Bubble (CoreWeave / Oracle)", expanded=True):
-      st.write(
-        "Unlike the 2000 dot-com equity bubble, Big Tech is locked in a Game Theory prisoner's dilemma—burning free cash flow on GPUs while AI data-center landlords (CoreWeave, Oracle) borrow at 10%–15% high-yield rates packaged into pension/insurance products. Watch credit spreads and debt rollovers, and never hold blindly without a trailing stop."
+
+      leaps_c = opt_rec.get("LEAPS_Call")
+      short_c = opt_rec.get("Short_Call")
+      short_p = opt_rec.get("Short_Put")
+
+      col_l, col_s = st.columns(2)
+      if scan_strategy_mode.startswith("Show Both") or scan_strategy_mode.startswith("Long Investment"):
+        with (col_l if scan_strategy_mode.startswith("Show Both") else st.container()):
+          if leaps_c:
+            st.markdown(
+              f'<div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:12px 14px;margin-bottom:8px;">'
+              f'<div style="display:flex;justify-content:space-between;align-items:center;">'
+              f'<span style="font-weight:800;color:#0f291e;font-size:0.92rem;">🏛️ LONG INVESTMENT: LEAPS CALL (85–90% Δ)</span>'
+              f'<span class="badge {leaps_c["Verdict_Badge"]}">{leaps_c["Verdict_Text"]}</span></div>'
+              f'<div style="font-size:1.05rem;font-weight:800;color:#0f291e;margin-top:6px;">'
+              f'{sym} {leaps_c["Expiration"]} (${leaps_c["Strike"]:,.2f} CALL) · {leaps_c["DTE"]} DTE · Delta: {leaps_c["Delta"]:.2f}</div>'
+              f'<div style="font-size:0.83rem;color:#334155;margin-top:4px;line-height:1.55;">'
+              f'<b>Mid Price:</b> ${leaps_c["Mid"]:,.2f} (Bid ${leaps_c["Bid"]:,.2f} / Ask ${leaps_c["Ask"]:,.2f}) · <b>1 Contract Cost:</b> ${leaps_c["Contract_Cost"]:,.0f}<br>'
+              f'<b>Intrinsic / Extrinsic:</b> ${leaps_c["Intrinsic"]:,.2f} / ${leaps_c["Extrinsic"]:,.2f} (<b>{leaps_c["Extrinsic_Pct"]:.1f}%</b> time fee) · <b>Leverage:</b> {leaps_c["Leverage"]:.1f}x · <b>Break-Even:</b> ${leaps_c["BreakEven"]:,.2f}<br>'
+              f'<b>Est. Option @ Stock Target (${d["Target_Price"]:,.2f}):</b> <span style="color:#15803d;font-weight:700;">${leaps_c["Opt_Target_Px"]:,.2f} ({leaps_c["Opt_Target_Pct"]:+.1f}%)</span> · '
+              f'<b>Est. Option @ Stock Stop (${d["Stop_Price"]:,.2f}):</b> <span style="color:#b91c1c;font-weight:700;">${leaps_c["Opt_Stop_Px"]:,.2f} ({leaps_c["Opt_Stop_Pct"]:+.1f}%)</span> · '
+              f'<b>Option R/R:</b> <span style="background:#dcfce7;color:#15803d;padding:1px 6px;border-radius:4px;font-weight:800;">{leaps_c["Opt_RR"]:.2f}R</span>'
+              f'</div></div>',
+              unsafe_allow_html=True
+            )
+            if st.button(f"+ Log {sym} ${leaps_c['Strike']:g} LEAPS Call ({leaps_c['Expiration']})", key=f"log_leaps_{sym}"):
+              new_opt = {
+                "id": f"{sym}_CALL_{int(time.time())}",
+                "Ticker": sym,
+                "Option_Type": "CALL",
+                "Strategy": "LEAPS Call (0.85-0.90 Δ)",
+                "Expiration": leaps_c["Expiration"],
+                "Strike": float(leaps_c["Strike"]),
+                "Contracts": 1,
+                "Buy_Premium": float(leaps_c["Mid"]),
+                "Buy_Date": datetime.now().strftime("%Y-%m-%d"),
+                "Stock_Entry": float(d["Price"]),
+                "Stock_Stop": float(d["Stop_Price"]),
+                "Stock_Target": float(d["Target_Price"]),
+                "Option_Stop": float(leaps_c["Opt_Stop_Px"]),
+                "Option_Target": float(leaps_c["Opt_Target_Px"]),
+                "HalfSold": False,
+                "Remarks": f"LEAPS {leaps_c['Delta']:.2f}Δ ({leaps_c['DTE']} DTE) · {d['TCT_Model']}"
+              }
+              options_positions.append(new_opt)
+              sync_file_to_github(options_positions, OPTIONS_POSITIONS_FILE)
+              log_options_ledger_entry("BUY OPEN", sym, "CALL", leaps_c["Expiration"], leaps_c["Strike"], 1, leaps_c["Mid"], leaps_c["Mid"], 0.0, 0.0, leaps_c["Opt_Stop_Px"], d["Stop_Price"], new_opt["Remarks"])
+              st.success(f"Logged {sym} {leaps_c['Expiration']} ${leaps_c['Strike']:g} CALL to Active Options!")
+              st.rerun()
+          else:
+            st.caption(f"No 0.80–0.92 Delta LEAPS Call found for {sym}.")
+
+      if scan_strategy_mode.startswith("Show Both") or scan_strategy_mode.startswith("Short-Term"):
+        with (col_s if scan_strategy_mode.startswith("Show Both") else st.container()):
+          # Choose whether to highlight the Short-Term Call (Dip-Buy / Breakout) or Short-Term Put (Bearish Breakdown)
+          show_put_first = bool(d.get("Below_SMA150") or d["TCT_Priority"] == 4)
+          chosen_short = short_p if (show_put_first and short_p) else (short_c or short_p)
+          alt_short = short_c if chosen_short == short_p else short_p
+          if chosen_short:
+            is_put = chosen_short["Type"] == "PUT"
+            s_tgt_ref = chosen_short.get("Bear_Stock_Target", d["Target_Price"]) if is_put else d["Target_Price"]
+            s_stp_ref = chosen_short.get("Bear_Stock_Stop", d["Stop_Price"]) if is_put else d["Stop_Price"]
+            flush_line = f' · <b>Est. 1D Premium Change:</b> <span style="color:{"#15803d" if chosen_short.get("Prem_Chg_Pct",0)<0 else "#475569"};font-weight:700;">{chosen_short.get("Prem_Chg_Pct", 0.0):+.1f}%</span>' if not is_put else ""
+            st.markdown(
+              f'<div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:12px 14px;margin-bottom:8px;">'
+              f'<div style="display:flex;justify-content:space-between;align-items:center;">'
+              f'<span style="font-weight:800;color:#0f291e;font-size:0.92rem;">⚡ SHORT-TERM TACTICAL BET ({chosen_short["Type"]})</span>'
+              f'<span class="badge {chosen_short["Verdict_Badge"]}">{chosen_short["Verdict_Text"]}</span></div>'
+              f'<div style="font-size:1.05rem;font-weight:800;color:#0f291e;margin-top:6px;">'
+              f'{sym} {chosen_short["Expiration"]} (${chosen_short["Strike"]:,.2f} {chosen_short["Type"]}) · {chosen_short["DTE"]} DTE · Delta: {chosen_short["Delta"]:.2f}</div>'
+              f'<div style="font-size:0.83rem;color:#334155;margin-top:4px;line-height:1.55;">'
+              f'<b>Mid Price:</b> ${chosen_short["Mid"]:,.2f} (Bid ${chosen_short["Bid"]:,.2f} / Ask ${chosen_short["Ask"]:,.2f}) · <b>1 Contract Cost:</b> ${chosen_short["Contract_Cost"]:,.0f} · <b>IV:</b> {chosen_short["IV_Pct"]:.1f}%{flush_line}<br>'
+              f'<b>Break-Even Stock Price:</b> ${chosen_short["BreakEven"]:,.2f} · <b>Stock Target / Stop Used:</b> ${s_tgt_ref:,.2f} / ${s_stp_ref:,.2f}<br>'
+              f'<b>Est. Option @ Target:</b> <span style="color:#15803d;font-weight:700;">${chosen_short["Opt_Target_Px"]:,.2f} ({chosen_short["Opt_Target_Pct"]:+.1f}%)</span> · '
+              f'<b>Est. Option @ Stop:</b> <span style="color:#b91c1c;font-weight:700;">${chosen_short["Opt_Stop_Px"]:,.2f} ({chosen_short["Opt_Stop_Pct"]:+.1f}%)</span> · '
+              f'<b>Option R/R:</b> <span style="background:#dcfce7;color:#15803d;padding:1px 6px;border-radius:4px;font-weight:800;">{chosen_short["Opt_RR"]:.2f}R</span>'
+              f'</div></div>',
+              unsafe_allow_html=True
+            )
+            b_sc1, b_sc2 = st.columns(2)
+            if b_sc1.button(f"+ Log {sym} ${chosen_short['Strike']:g} {chosen_short['Type']} ({chosen_short['Expiration']})", key=f"log_sh1_{sym}"):
+              new_opt = {
+                "id": f"{sym}_{chosen_short['Type']}_{int(time.time())}",
+                "Ticker": sym,
+                "Option_Type": chosen_short["Type"],
+                "Strategy": f"Short-Term {chosen_short['Type']} ({chosen_short['DTE']} DTE)",
+                "Expiration": chosen_short["Expiration"],
+                "Strike": float(chosen_short["Strike"]),
+                "Contracts": 1,
+                "Buy_Premium": float(chosen_short["Mid"]),
+                "Buy_Date": datetime.now().strftime("%Y-%m-%d"),
+                "Stock_Entry": float(d["Price"]),
+                "Stock_Stop": float(s_stp_ref),
+                "Stock_Target": float(s_tgt_ref),
+                "Option_Stop": float(chosen_short["Opt_Stop_Px"]),
+                "Option_Target": float(chosen_short["Opt_Target_Px"]),
+                "HalfSold": False,
+                "Remarks": f"{chosen_short['Verdict_Text']} · {chosen_short['Delta']:.2f}Δ"
+              }
+              options_positions.append(new_opt)
+              sync_file_to_github(options_positions, OPTIONS_POSITIONS_FILE)
+              log_options_ledger_entry("BUY OPEN", sym, chosen_short["Type"], chosen_short["Expiration"], chosen_short["Strike"], 1, chosen_short["Mid"], chosen_short["Mid"], 0.0, 0.0, chosen_short["Opt_Stop_Px"], s_stp_ref, new_opt["Remarks"])
+              st.success(f"Logged {sym} {chosen_short['Expiration']} ${chosen_short['Strike']:g} {chosen_short['Type']}!")
+              st.rerun()
+            if alt_short:
+              with b_sc2.popover(f"View Opposite Side ({alt_short['Type']} ${alt_short['Strike']:g})"):
+                st.markdown(
+                  f"**{sym} {alt_short['Expiration']} ${alt_short['Strike']:,.2f} {alt_short['Type']} ({alt_short['DTE']} DTE)**\n"
+                  f"- **Delta:** `{alt_short['Delta']:.2f}` · **Mid Price:** `${alt_short['Mid']:,.2f}` (`${alt_short['Contract_Cost']:,.0f}`/contract)\n"
+                  f"- **Est. Target / Stop:** `${alt_short['Opt_Target_Px']:,.2f}` (`{alt_short['Opt_Target_Pct']:+.1f}%`) / `${alt_short['Opt_Stop_Px']:,.2f}` (`{alt_short['Opt_Stop_Pct']:+.1f}%`) · **R/R:** `{alt_short['Opt_RR']:.2f}R`"
+                )
+                if st.button(f"Log {sym} ${alt_short['Strike']:g} {alt_short['Type']}", key=f"log_sh2_{sym}"):
+                  alt_is_put = alt_short["Type"] == "PUT"
+                  a_tgt = alt_short.get("Bear_Stock_Target", d["Target_Price"]) if alt_is_put else d["Target_Price"]
+                  a_stp = alt_short.get("Bear_Stock_Stop", d["Stop_Price"]) if alt_is_put else d["Stop_Price"]
+                  new_opt2 = {
+                    "id": f"{sym}_{alt_short['Type']}_{int(time.time())}",
+                    "Ticker": sym,
+                    "Option_Type": alt_short["Type"],
+                    "Strategy": f"Short-Term {alt_short['Type']} ({alt_short['DTE']} DTE)",
+                    "Expiration": alt_short["Expiration"],
+                    "Strike": float(alt_short["Strike"]),
+                    "Contracts": 1,
+                    "Buy_Premium": float(alt_short["Mid"]),
+                    "Buy_Date": datetime.now().strftime("%Y-%m-%d"),
+                    "Stock_Entry": float(d["Price"]),
+                    "Stock_Stop": float(a_stp),
+                    "Stock_Target": float(a_tgt),
+                    "Option_Stop": float(alt_short["Opt_Stop_Px"]),
+                    "Option_Target": float(alt_short["Opt_Target_Px"]),
+                    "HalfSold": False,
+                    "Remarks": f"{alt_short['Verdict_Text']} · {alt_short['Delta']:.2f}Δ"
+                  }
+                  options_positions.append(new_opt2)
+                  sync_file_to_github(options_positions, OPTIONS_POSITIONS_FILE)
+                  log_options_ledger_entry("BUY OPEN", sym, alt_short["Type"], alt_short["Expiration"], alt_short["Strike"], 1, alt_short["Mid"], alt_short["Mid"], 0.0, 0.0, alt_short["Opt_Stop_Px"], a_stp, new_opt2["Remarks"])
+                  st.rerun()
+
+  with opt_tab2:
+    st.markdown("### Active Options Positions & Rule Enforcer (LEAPS & Short-Term Contracts)")
+    # Calculate live portfolio metrics across open option contracts
+    tot_opt_cost = 0.0
+    tot_opt_val = 0.0
+    live_opt_quotes = {}
+    bucket_120 = int(time.time() // 120)
+    for op in options_positions:
+      s_tk = op["Ticker"]
+      s_px = float(stock_data_map.get(s_tk, {}).get("Price", op.get("Stock_Entry", 100.0)))
+      q_info = _fetch_live_option_contract_quote_cached(
+        s_tk, op["Expiration"], op["Strike"], op["Option_Type"], s_px, refresh_bucket=bucket_120
       )
-    with st.expander("2. Eurozone Crisis 2.0 & Capital Flight to USD Assets", expanded=False):
-      st.write(
-        "Europe holds $8T in USD assets and pays €260B+/yr to US cloud/AI giants while facing high energy costs and sovereign debt strain (Italy/France). Pressure on the Euro forces global capital to flee into US Treasuries and US stocks—repeating the 2009–2010 Eurozone crisis rally."
+      live_opt_quotes[op["id"]] = q_info
+      qty = int(op.get("Contracts", 1))
+      b_prem = float(op.get("Buy_Premium", 1.0))
+      lv_prem = float(q_info.get("Mid", b_prem))
+      tot_opt_cost += qty * b_prem * 100.0
+      tot_opt_val += qty * lv_prem * 100.0
+
+    opt_unreal_pnl = tot_opt_val - tot_opt_cost
+    opt_unreal_pct = (opt_unreal_pnl / tot_opt_cost * 100.0) if tot_opt_cost > 0 else 0.0
+    opt_realized_tot = sum(float(x.get("Gain_Loss_USD", 0.0)) for x in options_ledger if x.get("Action") in ("SELL PARTIAL", "CLOSE"))
+
+    om1, om2, om3, om4 = st.columns(4)
+    om1.metric("Total Options Cost Basis", f"${tot_opt_cost:,.2f}")
+    om2.metric("Current Options Market Value", f"${tot_opt_val:,.2f}")
+    om3.metric("Open Options Unrealized P&L", f"${opt_unreal_pnl:+,.2f}", f"{opt_unreal_pct:+.2f}%")
+    om4.metric("Closed Options Realized P&L", f"${opt_realized_tot:+,.2f}")
+
+    with st.expander("Log a New Option Trade Manually (LEAPS Call or Short-Term Call/Put)", expanded=not bool(options_positions)):
+      oc1, oc2, oc3, oc4, oc5, oc6 = st.columns([1.1, 1.0, 1.4, 1.2, 1.0, 1.2])
+      m_sym = oc1.text_input("Ticker", placeholder="e.g. NVDA", key="m_opt_sym").upper().strip()
+      m_type = oc2.selectbox("Type", ["CALL", "PUT"], key="m_opt_type")
+      m_strat = oc3.selectbox("Strategy", ["LEAPS Call (0.85-0.90 Δ)", "Short-Term Call Bet", "Short-Term Put Bet", "Pre-Earnings Speculative"], key="m_opt_strat")
+      m_exp = oc4.text_input("Expiration (YYYY-MM-DD)", value="2027-09-17", key="m_opt_exp").strip()
+      m_strk = oc5.number_input("Strike ($)", min_value=0.5, value=150.0, step=2.5, key="m_opt_strk")
+      m_qty = oc6.number_input("Contracts", min_value=1, value=1, step=1, key="m_opt_qty")
+
+      oc7, oc8, oc9, oc10, oc11 = st.columns([1.2, 1.2, 1.2, 1.2, 2.2])
+      m_bprem = oc7.number_input("Buy Premium ($/sh)", min_value=0.05, value=15.0, step=0.5, key="m_opt_bprem")
+      default_opt_stp = round(m_bprem * (0.78 if m_strat.startswith("LEAPS") else 0.65), 2)
+      default_opt_tgt = round(m_bprem * (1.40 if m_strat.startswith("LEAPS") else 1.80), 2)
+      m_ostp = oc8.number_input("Option Stop ($/sh)", min_value=0.01, value=default_opt_stp, step=0.5, key="m_opt_ostp")
+      m_otgt = oc9.number_input("Option Target ($/sh)", min_value=0.05, value=default_opt_tgt, step=0.5, key="m_opt_otgt")
+      m_sstp = oc10.number_input("Stock Stop ($)", min_value=0.01, value=100.0, step=1.0, key="m_opt_sstp")
+      m_rmk = oc11.text_input("Remarks / Thesis", placeholder="e.g. 0.88 Delta LEAPS on Stage 2 pullback; or NVDA next-week breakdown put", key="m_opt_rmk")
+
+      if st.button("Save Option Contract to Portfolio", type="primary", key="m_opt_save_btn"):
+        if m_sym:
+          s_curr = float(stock_data_map.get(m_sym, {}).get("Price", m_strk))
+          new_op = {
+            "id": f"{m_sym}_{m_type}_{int(time.time())}",
+            "Ticker": m_sym,
+            "Option_Type": m_type,
+            "Strategy": m_strat,
+            "Expiration": m_exp,
+            "Strike": float(m_strk),
+            "Contracts": int(m_qty),
+            "Buy_Premium": float(m_bprem),
+            "Buy_Date": datetime.now().strftime("%Y-%m-%d"),
+            "Stock_Entry": s_curr,
+            "Stock_Stop": float(m_sstp),
+            "Stock_Target": round(s_curr * (1.15 if m_type == "CALL" else 0.88), 2),
+            "Option_Stop": float(m_ostp),
+            "Option_Target": float(m_otgt),
+            "HalfSold": False,
+            "Remarks": m_rmk.strip()
+          }
+          options_positions.append(new_op)
+          sync_file_to_github(options_positions, OPTIONS_POSITIONS_FILE)
+          log_options_ledger_entry("BUY OPEN", m_sym, m_type, m_exp, m_strk, m_qty, m_bprem, m_bprem, 0.0, 0.0, m_ostp, m_sstp, m_rmk)
+          if m_sym not in watchlists["Options Radar"]:
+            watchlists["Options Radar"].append(m_sym)
+            sync_file_to_github(watchlists, DATA_FILE)
+          st.success(f"Logged {m_qty}x {m_sym} {m_exp} ${m_strk:g} {m_type} @ ${m_bprem:.2f}!")
+          st.rerun()
+
+    st.markdown("---")
+    if options_positions:
+      for idx_o, op in enumerate(options_positions):
+        sym = op["Ticker"]
+        o_type = op.get("Option_Type", "CALL")
+        exp_s = op.get("Expiration", "N/A")
+        strk = float(op.get("Strike", 0.0))
+        qty = int(op.get("Contracts", 1))
+        b_prem = float(op.get("Buy_Premium", 1.0))
+        o_stp = float(op.get("Option_Stop", b_prem * 0.70))
+        o_tgt = float(op.get("Option_Target", b_prem * 1.50))
+        s_stp = float(op.get("Stock_Stop", 0.0))
+        s_live = float(stock_data_map.get(sym, {}).get("Price", op.get("Stock_Entry", strk)))
+        q_live = live_opt_quotes.get(op["id"], {"Mid": b_prem, "Delta": 0.50, "DTE": 30, "IV_Pct": 40.0})
+        lv_prem = float(q_live.get("Mid", b_prem))
+        dte_rem = int(q_live.get("DTE", 30))
+        lv_delta = float(q_live.get("Delta", 0.50))
+        cost_usd = qty * b_prem * 100.0
+        mkt_usd = qty * lv_prem * 100.0
+        pnl_usd = mkt_usd - cost_usd
+        pnl_pct = ((lv_prem - b_prem) / b_prem) * 100.0 if b_prem > 0 else 0.0
+        clr_p = "#15803d" if pnl_usd >= 0 else "#b91c1c"
+        rmk_o = op.get("Remarks", "") or op.get("Strategy", "")
+
+        cp1, cp2, cp3 = st.columns([1.7, 4.4, 1.9])
+        with cp1:
+          st.markdown(
+            f"**<a href='{USER_QUERY_PREFIX}inspect={sym}' target='_self' class='ticker-link'>{sym}</a> "
+            f"<span class='badge {'badge-tct-buy' if o_type=='CALL' else 'badge-tct-sell'}'>{o_type}</span>**<br>"
+            f"<span style='font-size:1.02rem;font-weight:800;color:#0f291e;'>{exp_s} · ${strk:,.2f} Strike</span><br>"
+            f"<span style='font-size:0.80rem;color:#475569;'><b>DTE:</b> {dte_rem}d · <b>Delta:</b> {lv_delta:.2f} · <b>Stock:</b> ${s_live:,.2f}</span>",
+            unsafe_allow_html=True
+          )
+        with cp2:
+          st.markdown(
+            f"<div style='display:flex;justify-content:space-between;padding:8px 12px;background:#f8f9fa;border-radius:8px;border:1px solid #e2e8f0;'>"
+            f"<div><span style='font-size:0.73rem;color:#64748b;'>Buy Prem & Qty</span><br><b>${b_prem:,.2f}</b> <span style='font-size:0.76rem;'>({qty}x = ${cost_usd:,.0f})</span></div>"
+            f"<div><span style='font-size:0.73rem;color:#64748b;'>Live Mid Prem</span><br><b>${lv_prem:,.2f}</b> <span style='font-size:0.76rem;'>(${mkt_usd:,.0f})</span></div>"
+            f"<div><span style='font-size:0.73rem;color:#64748b;'>Option Stop</span><br><b style='color:#dc2626;'>${o_stp:,.2f}</b></div>"
+            f"<div><span style='font-size:0.73rem;color:#64748b;'>Option Target</span><br><b style='color:#059669;'>${o_tgt:,.2f}</b></div>"
+            f"<div><span style='font-size:0.73rem;color:#64748b;'>Unrealized P&L</span><br><b style='color:{clr_p};'>${pnl_usd:+,.2f} ({pnl_pct:+.1f}%)</b></div>"
+            f"</div>"
+            f"<div style='font-size:0.80rem;color:#334155;margin-top:5px;'><b>Stock Trigger Stop:</b> ${s_stp:,.2f} · <b>Thesis:</b> <i>{rmk_o}</i></div>",
+            unsafe_allow_html=True
+          )
+          # Rule Enforcer Warnings for Options
+          stock_stop_hit = (o_type == "CALL" and s_stp > 0 and s_live <= s_stp) or (o_type == "PUT" and s_stp > 0 and s_live >= s_stp)
+          if lv_prem <= o_stp:
+            st.error(f"🚨 OPTION STOP-LOSS HIT: {sym} ${strk:g} {o_type} premium (${lv_prem:,.2f}) dropped to/below your Option Stop (${o_stp:,.2f})! Cut loss to protect capital.")
+          elif stock_stop_hit:
+            st.error(f"🚨 UNDERLYING STOCK STOP HIT: {sym} stock (${s_live:,.2f}) violated your Stock Stop (${s_stp:,.2f})! Exit the option before further delta/theta loss.")
+          elif lv_prem >= o_tgt and not op.get("HalfSold", False):
+            st.warning(f"🎯 OPTION PROFIT TARGET REACHED (${lv_prem:,.2f} >= ${o_tgt:,.2f})! Open 'Manage Option' to Sell 50% or lock in your profit stop.")
+          elif "LEAPS" in str(op.get("Strategy", "")) and dte_rem <= 120:
+            st.warning(f"⏳ LEAPS 120-DTE ROLL WARNING: Only {dte_rem} DTE remaining. Roll out to a 9–12 month expiration or close to avoid accelerating Theta decay.")
+          elif dte_rem <= 4:
+            st.warning(f"⚠️ EXPIRATION WARNING: Only {dte_rem} DTE left on this short-term contract—close or roll before expiration!")
+        with cp3:
+          with st.popover("Manage Option", use_container_width=True):
+            st.markdown(f"**Manage `{sym} {exp_s} ${strk:g} {o_type}` ({qty}x)**")
+            ot1, ot2, ot3 = st.tabs(["Sell/Trim", "Trail Stop", "Close/Delete"])
+            with ot1:
+              trim_qty = st.number_input("Contracts to Sell", min_value=1, max_value=max(1, qty), value=max(1, qty // 2), key=f"otrim_q_{op['id']}")
+              trim_px = st.number_input("Sell Premium ($/sh)", min_value=0.01, value=float(round(lv_prem, 2)), step=0.25, key=f"otrim_px_{op['id']}")
+              new_ostp_after = st.number_input("Raise Option Stop on Remaining ($/sh)", min_value=0.01, value=float(round(b_prem, 2)), step=0.25, key=f"otrim_stp_{op['id']}")
+              if st.button("Execute Partial Option Sale", type="primary", use_container_width=True, key=f"otrim_btn_{op['id']}"):
+                r_usd = (trim_px - b_prem) * trim_qty * 100.0
+                r_pct = ((trim_px - b_prem) / b_prem) * 100.0 if b_prem > 0 else 0.0
+                log_options_ledger_entry("SELL PARTIAL", sym, o_type, exp_s, strk, trim_qty, b_prem, trim_px, r_usd, r_pct, new_ostp_after, s_stp, f"Trimmed {trim_qty}x @ ${trim_px:.2f}")
+                rem_q = qty - trim_qty
+                if rem_q <= 0:
+                  options_positions.pop(idx_o)
+                else:
+                  options_positions[idx_o]["Contracts"] = rem_q
+                  options_positions[idx_o]["HalfSold"] = True
+                  options_positions[idx_o]["Option_Stop"] = round(float(new_ostp_after), 2)
+                sync_file_to_github(options_positions, OPTIONS_POSITIONS_FILE)
+                st.rerun()
+            with ot2:
+              upd_ostp = st.number_input("New Option Stop ($/sh)", min_value=0.01, value=float(round(o_stp, 2)), step=0.25, key=f"otrail_ostp_{op['id']}")
+              upd_otgt = st.number_input("New Option Target ($/sh)", min_value=0.05, value=float(round(o_tgt, 2)), step=0.5, key=f"otrail_otgt_{op['id']}")
+              upd_sstp = st.number_input("New Underlying Stock Stop ($)", min_value=0.01, value=float(round(s_stp, 2)), step=0.5, key=f"otrail_sstp_{op['id']}")
+              if st.button("Save Updated Stops & Target", type="primary", use_container_width=True, key=f"otrail_btn_{op['id']}"):
+                options_positions[idx_o]["Option_Stop"] = round(float(upd_ostp), 2)
+                options_positions[idx_o]["Option_Target"] = round(float(upd_otgt), 2)
+                options_positions[idx_o]["Stock_Stop"] = round(float(upd_sstp), 2)
+                sync_file_to_github(options_positions, OPTIONS_POSITIONS_FILE)
+                st.rerun()
+            with ot3:
+              close_prem = st.number_input("Full Exit Sell Premium ($/sh)", min_value=0.01, value=float(round(lv_prem, 2)), step=0.25, key=f"oclose_px_{op['id']}")
+              close_note = st.text_input("Exit Note", value="Closed option position", key=f"oclose_rmk_{op['id']}")
+              if st.button("Close Option Position & Log to Ledger", type="primary", use_container_width=True, key=f"oclose_btn_{op['id']}"):
+                r_usd = (close_prem - b_prem) * qty * 100.0
+                r_pct = ((close_prem - b_prem) / b_prem) * 100.0 if b_prem > 0 else 0.0
+                log_options_ledger_entry("CLOSE", sym, o_type, exp_s, strk, qty, b_prem, close_prem, r_usd, r_pct, o_stp, s_stp, f"{rmk_o} | {close_note}".strip(" |"))
+                options_positions.pop(idx_o)
+                sync_file_to_github(options_positions, OPTIONS_POSITIONS_FILE)
+                st.rerun()
+              if st.button("Delete Without Logging", use_container_width=True, key=f"odel_btn_{op['id']}"):
+                options_positions.pop(idx_o)
+                sync_file_to_github(options_positions, OPTIONS_POSITIONS_FILE)
+                st.rerun()
+        st.markdown("<hr style='margin:8px 0;'>", unsafe_allow_html=True)
+    else:
+      st.info("No open option contracts tracked yet. Click '+ Log' on any option card in Tab 1 or use 'Log a New Option Trade Manually' above!")
+
+    st.markdown("### Complete Options Trade Ledger & Excel Export")
+    if options_ledger:
+      df_oledger = pd.DataFrame(list(reversed(options_ledger)))
+      st.dataframe(df_oledger, use_container_width=True, hide_index=True)
+      oc_dl1, oc_dl2 = st.columns(2)
+      try:
+        obuf = io.BytesIO()
+        with pd.ExcelWriter(obuf, engine="openpyxl") as writer:
+          df_oledger.to_excel(writer, sheet_name="Options_Ledger", index=False)
+        oc_dl1.download_button(
+          "Download Options Ledger Excel (.xlsx)",
+          data=obuf.getvalue(),
+          file_name=f"options_ledger_{datetime.now().strftime('%Y%m%d')}.xlsx",
+          mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          type="primary",
+          use_container_width=True,
+          key="dl_opt_xlsx"
+        )
+      except Exception:
+        pass
+      oc_dl2.download_button(
+        "Download Options Ledger CSV (.csv)",
+        data=df_oledger.to_csv(index=False).encode("utf-8"),
+        file_name=f"options_ledger_{datetime.now().strftime('%Y%m%d')}.csv",
+        mime="text/csv",
+        use_container_width=True,
+        key="dl_opt_csv"
       )
-    with st.expander("3. Dec 2026 23-Hour US Trading & Stablecoin Liquidity Siphon", expanded=False):
-      st.write(
-        "23-hour US trading removes the Asian time-zone barrier, draining retail liquidity from Asian exchanges and shifting pricing power to US hours. As Asian investors use USD stablecoins (USDT/USDC) to buy US stocks, reserve laws force 1:1 US Treasury bill purchases—absorbing US debt while fueling US equity leaders."
-      )
-    st.markdown("**Quick Macro & Portfolio Prompts:**")
-    qp1, qp2 = st.columns(2)
-    prompt_to_send = None
-    if qp1.button("Review My Open Positions", use_container_width=True):
-      prompt_to_send = "Review my current active positions, unrealized P&L, and stop-losses. Which positions need stop adjustments or partial profit-taking right now?"
-    if qp2.button("Macro & Bull 2/3 Strategy", use_container_width=True):
-      prompt_to_send = "How should I position my portfolio right now given the Bull 2 to Bull 3 rate-cycle transition, the AI debt cycle, and 23-hour US trading liquidity flows?"
-  with col_chat:
-    st.subheader("Gemini Co-Pilot Chat")
-    curr_key = get_gemini_api_key()
-    with st.expander("Gemini API Key Settings" if curr_key else "Enter Gemini API Key to Enable Chat", expanded=not bool(curr_key)):
-      in_key = st.text_input("Gemini API Key (from Google AI Studio)", value=curr_key, type="password", key="gem_key_in")
-      if st.button("Save API Key", key="save_gem_key"):
-        settings["gemini_api_key"] = in_key.strip()
-        save_json(SETTINGS_FILE, settings)
-        st.success("API Key saved!")
-        st.rerun()
-    pos_summary = []
-    for p in positions:
-      pos_summary.append(f"{p['Ticker']}: {p['Shares']} shs @ ${p['BuyPrice']:.2f}, Stop ${p['StopLoss']:.2f}, Remarks: {p.get('Remarks', '')}")
-    port_ctx = "Active Positions: " + ("; ".join(pos_summary) if pos_summary else "None open.")
-    chat_box = st.container(height=420)
-    with chat_box:
-      if not st.session_state.chat_messages:
-        st.info("Ask me anything about your Active Positions, Watchlist setups, the Bull 1-2-3 / Bear 1-2-3 rate cycle, or the Sunday macro thesis!")
-      for m in st.session_state.chat_messages:
-        with st.chat_message(m["role"]):
-          st.markdown(m["content"])
-    user_q = st.chat_input("Ask about stocks, your portfolio stops, or macroeconomy...")
-    active_prompt = prompt_to_send or user_q
-    if active_prompt:
-      st.session_state.chat_messages.append({"role": "user", "content": active_prompt})
-      reply = query_gemini_copilot(active_prompt, st.session_state.chat_messages[:-1], port_ctx)
-      st.session_state.chat_messages.append({"role": "assistant", "content": reply})
-      st.rerun()
-    if st.session_state.chat_messages:
-      if st.button("Clear Chat History", key="clr_chat_btn"):
-        st.session_state.chat_messages = []
-        st.rerun()
+    else:
+      st.caption("No historical option ledger entries recorded yet.")
+
+
 MACRO_SYMBOLS = {
-  "S&P 500": "^GSPC", "Dow Jones": "^DJI", "Nasdaq": "^IXIC", "VIX": "^VIX",
-  "Gold": "GC=F", "Silver": "SI=F", "Copper": "HG=F",
-  "DXY (USD)": "DX-Y.NYB", "USD/JPY": "JPY=X", "Bitcoin": "BTC-USD", "Ethereum": "ETH-USD"
+  "S&P Fut": "ES=F",
+  "Dow Fut": "YM=F",
+  "Nasdaq Fut": "NQ=F",
+  "VIX": "^VIX",
+  "Gold": "GC=F",
+  "Silver": "SI=F",
+  "DXY": "DX-Y.NYB",
+  "USD/JPY": "JPY=X",
+  "BTC": "BTC-USD",
+  "ETH": "ETH-USD"
 }
 
-@st.cache_data(ttl=300)
-def fetch_macro_and_regime():
-  ticks = list(MACRO_SYMBOLS.values())
+def _normalize_yf_pct(price, chg, raw_pct):
+  """Normalizes Yahoo Finance changePercent (handles both 2.18 and 0.0218 formats)."""
+  base = price - chg
+  implied = (chg / base * 100.0) if base and abs(base) > 1e-9 else None
+  if raw_pct is not None and not (isinstance(raw_pct, float) and np.isnan(raw_pct)):
+    rp = float(raw_pct)
+    if implied is not None and abs(implied) > 1e-4:
+      if abs(rp * 100.0 - implied) < abs(rp - implied):
+        return rp * 100.0
+      return rp
+    return rp
+  return implied if implied is not None else 0.0
+
+def _fetch_single_yf_direct_quote(sym, mode="regular"):
+  """Reads Yahoo Finance's own written-out live quote fields (no manual iloc[-2] math)."""
+  try:
+    tk = yf.Ticker(sym)
+    info = {}
+    try:
+      info = tk.info or {}
+    except Exception:
+      info = {}
+    if info:
+      m_state = str(info.get("marketState", "") or "").upper()
+      reg_px = info.get("regularMarketPrice") or info.get("currentPrice")
+      reg_chg = info.get("regularMarketChange")
+      reg_pct_raw = info.get("regularMarketChangePercent")
+      reg_prev = info.get("regularMarketPreviousClose") or info.get("previousClose")
+      day_h = info.get("regularMarketDayHigh") or info.get("dayHigh")
+      day_l = info.get("regularMarketDayLow") or info.get("dayLow")
+
+      if mode == "extended":
+        pre_px = info.get("preMarketPrice")
+        pre_chg = info.get("preMarketChange")
+        pre_pct_raw = info.get("preMarketChangePercent")
+        pre_tm = int(info.get("preMarketTime", 0) or 0)
+        post_px = info.get("postMarketPrice")
+        post_chg = info.get("postMarketChange")
+        post_pct_raw = info.get("postMarketChangePercent")
+        post_tm = int(info.get("postMarketTime", 0) or 0)
+
+        chosen = None
+        if m_state.startswith("PRE") and pre_px is not None:
+          chosen = ("PRE", float(pre_px), pre_chg, pre_pct_raw, reg_px or reg_prev)
+        elif (m_state.startswith("POST") or m_state == "CLOSED") and post_px is not None:
+          if pre_px is not None and pre_tm > post_tm:
+            chosen = ("PRE", float(pre_px), pre_chg, pre_pct_raw, reg_px or reg_prev)
+          else:
+            chosen = ("POST", float(post_px), post_chg, post_pct_raw, reg_px or reg_prev)
+        elif pre_px is not None and post_px is not None:
+          if pre_tm >= post_tm:
+            chosen = ("PRE", float(pre_px), pre_chg, pre_pct_raw, reg_px or reg_prev)
+          else:
+            chosen = ("POST", float(post_px), post_chg, post_pct_raw, reg_px or reg_prev)
+        elif pre_px is not None:
+          chosen = ("PRE", float(pre_px), pre_chg, pre_pct_raw, reg_px or reg_prev)
+        elif post_px is not None:
+          chosen = ("POST", float(post_px), post_chg, post_pct_raw, reg_px or reg_prev)
+
+        if chosen is not None:
+          sess_tag, px, raw_c, raw_p, ref_p = chosen
+          if raw_c is not None:
+            chg = float(raw_c)
+          elif ref_p:
+            chg = px - float(ref_p)
+          else:
+            chg = 0.0
+          pct = _normalize_yf_pct(px, chg, raw_p)
+          dh = max(float(day_h), px) if day_h else px
+          dl = min(float(day_l), px) if day_l else px
+          return {
+            "Price": px, "Change": chg, "Change_Pct": pct,
+            "Day_High": dh, "Day_Low": dl, "Session": sess_tag
+          }
+
+      if reg_px is not None:
+        px = float(reg_px)
+        if reg_chg is not None:
+          chg = float(reg_chg)
+        elif reg_prev:
+          chg = px - float(reg_prev)
+        else:
+          chg = 0.0
+        pct = _normalize_yf_pct(px, chg, reg_pct_raw)
+        dh = float(day_h) if day_h else px
+        dl = float(day_l) if day_l else px
+        return {
+          "Price": px, "Change": chg, "Change_Pct": pct,
+          "Day_High": dh, "Day_Low": dl, "Session": m_state or "LIVE"
+        }
+
+    # Fallback: Yahoo Finance fast_info official last_price & previous_close
+    fi = getattr(tk, "fast_info", None)
+    if fi is not None:
+      px = getattr(fi, "last_price", None)
+      prev_c = getattr(fi, "previous_close", None)
+      if px is not None and float(px) > 0:
+        px_f = float(px)
+        pc_f = float(prev_c) if (prev_c is not None and float(prev_c) > 0) else px_f
+        chg = px_f - pc_f
+        pct = (chg / pc_f * 100.0) if pc_f > 0 else 0.0
+        dh = float(getattr(fi, "day_high", px_f) or px_f)
+        dl = float(getattr(fi, "day_low", px_f) or px_f)
+        return {
+          "Price": px_f, "Change": chg, "Change_Pct": pct,
+          "Day_High": max(dh, px_f), "Day_Low": min(dl, px_f), "Session": "LIVE"
+        }
+  except Exception:
+    pass
+  return None
+
+@st.cache_data(ttl=45, show_spinner=False)
+def fetch_yf_direct_quotes_batch(tickers_tuple, mode="regular", refresh_bucket=0):
+  """Fetches direct Yahoo Finance real-time quotes for multiple symbols in parallel."""
+  syms = [str(s).strip().upper() for s in tickers_tuple if str(s).strip()]
+  if not syms:
+    return {}
+  results = _safe_parallel_map(
+    lambda s: (s, _fetch_single_yf_direct_quote(s, mode=mode)),
+    syms,
+    max_workers=8
+  )
+  return {s: q for s, q in results if q is not None}
+
+@st.cache_data(ttl=45, show_spinner=False)
+def fetch_macro_banner_quotes(refresh_bucket=0):
+  """Fetches Yahoo Finance's direct 24-hour live quotes for the 10-card macro banner."""
+  sym_list = list(MACRO_SYMBOLS.values())
+  q_map = fetch_yf_direct_quotes_batch(tuple(sym_list), mode="regular", refresh_bucket=refresh_bucket)
   out = {}
+  for name, sym in MACRO_SYMBOLS.items():
+    q = q_map.get(sym.upper())
+    if q is not None:
+      out[name] = (q["Price"], q["Change"], q["Change_Pct"])
+  return out
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_market_regime_status(vix_live=None):
+  """Computes the Dashboard Market Regime banner from S&P 500 20/50 EMA and live VIX."""
   regime = {"label": "MARKET REGIME: BULLISH — S&P 500 Holding Trend · Favorable for New Setups", "bg": "#dcfce7", "border": "#86efac", "color": "#14532d"}
   try:
-    df = yf.download(ticks, period="3mo", interval="1d", group_by="ticker", progress=False)
-    for name, sym in MACRO_SYMBOLS.items():
-      sub = _extract_ticker_df(df, sym, len(ticks)).dropna(subset=["Close"])
-      if len(sub) >= 2:
-        c, pc = float(sub["Close"].iloc[-1]), float(sub["Close"].iloc[-2])
-        out[name] = (c, c - pc, ((c - pc) / pc) * 100.0 if pc != 0 else 0.0)
-    sp = _extract_ticker_df(df, "^GSPC", len(ticks)).dropna(subset=["Close"])
+    sp = yf.Ticker("^GSPC").history(period="3mo", interval="1d").dropna(subset=["Close"])
     if len(sp) >= 50:
       sp_c = float(sp["Close"].iloc[-1])
       sp_ema20 = float(sp["Close"].ewm(span=20, adjust=False).mean().iloc[-1])
       sp_ema50 = float(sp["Close"].ewm(span=50, adjust=False).mean().iloc[-1])
-      vix_c = out.get("VIX", (18.0, 0, 0))[0]
+      vix_c = float(vix_live) if vix_live is not None else 18.0
       if sp_c > sp_ema50 and sp_c > sp_ema20 and vix_c < 21.0:
         regime = {"label": f"MARKET REGIME: BULLISH (S&P 500 Above 20 & 50 EMA · VIX {vix_c:.1f}) — Green Light for TCT, Swing & Momentum Buys", "bg": "#dcfce7", "border": "#86efac", "color": "#14532d"}
       elif sp_c < sp_ema50 or vix_c >= 25.0:
@@ -1641,7 +2621,43 @@ def fetch_macro_and_regime():
         regime = {"label": f"MARKET REGIME: CHOPPY / CAUTION (S&P Consolidating · VIX {vix_c:.1f}) — Be Selective, Focus on 20-EMA Pullbacks & True TCT Bottoms", "bg": "#fef9c3", "border": "#fde047", "color": "#713f12"}
   except Exception:
     pass
-  return out, regime
+  return regime
+
+def fetch_macro_and_regime(refresh_bucket=0):
+  macro_out = fetch_macro_banner_quotes(refresh_bucket=refresh_bucket)
+  vix_val = macro_out.get("VIX", (18.0, 0.0, 0.0))[0]
+  regime_info = fetch_market_regime_status(vix_live=round(float(vix_val), 1))
+  return macro_out, regime_info
+
+def render_macro_banner_html(macro_data):
+  if not macro_data:
+    return ""
+  cards = []
+  for name, (price, chg, pct) in macro_data.items():
+    if name in ("BTC",):
+      p_str = f"{price:,.0f}"
+      c_str = f"{chg:+,.0f}"
+    elif abs(price) >= 1000:
+      p_str = f"{price:,.1f}"
+      c_str = f"{chg:+,.1f}"
+    else:
+      p_str = f"{price:,.2f}"
+      c_str = f"{chg:+,.2f}"
+    arrow = "▲" if chg >= 0 else "▼"
+    cls = "tick-pos" if chg >= 0 else "tick-neg"
+    cards.append(
+      f'<div class="macro-card">'
+      f'<div class="macro-title">{name}</div>'
+      f'<div class="macro-price">{p_str}</div>'
+      f'<div class="{cls}">{arrow}{c_str} ({pct:+.2f}%)</div>'
+      f'</div>'
+    )
+  return f'<div class="macro-container">{"".join(cards)}</div>'
+
+def fetch_extended_hours_quotes(tickers_tuple, refresh_bucket=0):
+  """Fetches Yahoo Finance's direct written-out Pre-Market & After-Hours quotes."""
+  return fetch_yf_direct_quotes_batch(tickers_tuple, mode="extended", refresh_bucket=refresh_bucket)
+
 st.sidebar.markdown(
   '<div style="padding:10px 0 20px 0;">'
   '<span style="display:inline-block;width:9px;height:9px;background:#22c55e;'
@@ -1650,43 +2666,29 @@ st.sidebar.markdown(
   'MULTI-PLAYBOOK LIVE ENGINE</span>'
   '<h2 style="color:#f4efe6 !important;margin:6px 0 0 0;font-size:1.4rem;">Ledger</h2>'
   '<span style="font-size:0.75rem;color:#c5a059;text-transform:uppercase;'
-  'letter-spacing:0.1em;font-weight:600;">Momentum · Stage 2 · TCT v11.2</span></div>',
+  'letter-spacing:0.1em;font-weight:600;">Momentum · Stage 2 · TCT v12.2</span></div>',
   unsafe_allow_html=True
 )
+if st.session_state.get("nav_radio") not in VALID_NAV_TABS:
+  st.session_state["nav_radio"] = "Dashboard"
 navigation = st.sidebar.radio(
   "Navigation",
-  [
-    "Dashboard",
-    "Active Positions",
-    "Live Real-Time Quotes",
-    "Screener",
-    "Watchlist",
-    "Precious Metals, Crypto & Currency",
-    "AI Macro & Trade Co-Pilot",
-    "News & Earnings",
-    "Settings"
-  ],
+  VALID_NAV_TABS,
   key="nav_radio", label_visibility="collapsed", on_change=clear_inspection
 )
 st.sidebar.markdown("---")
 sync_badge = "GitHub Auto-Sync Active" if get_github_token() else "Local Mode (Add GITHUB_TOKEN)"
-st.sidebar.markdown(f"""<div style="position:fixed;bottom:18px;font-size:0.74rem;color:#a1a1aa;">{sync_badge}<br>Tap any <b>Stock Symbol</b> to open chart</div>""", unsafe_allow_html=True)
+profile_badge = f"Profile: {ACTIVE_USER}" if ACTIVE_USER else "Profile: Shared Default"
+st.sidebar.markdown(f"""<div style="position:fixed;bottom:18px;font-size:0.74rem;color:#a1a1aa;">{profile_badge}<br>{sync_badge}<br>Tap any <b>Stock Symbol</b> to open chart</div>""", unsafe_allow_html=True)
 
 if navigation != "Live Real-Time Quotes" or st.session_state.inspect_symbol is not None:
-  macro_data, regime_info = fetch_macro_and_regime()
+  macro_data, regime_info = fetch_macro_and_regime(refresh_bucket=int(time.time() // 60))
   if macro_data:
-    cards_html = "".join([
-      f'<div class="macro-card"><div class="macro-title">{name}</div>'
-      f'<div class="macro-price">{price:,.2f}</div>'
-      f'<div class="{"tick-pos" if chg >= 0 else "tick-neg"}">'
-      f'{"▲ +" if chg >= 0 else "▼ "}{chg:.2f} ({"+" if chg >= 0 else ""}{pct:.2f}%)</div></div>'
-      for name, (price, chg, pct) in macro_data.items()
-    ])
-    st.markdown(f'<div class="macro-container">{cards_html}</div>', unsafe_allow_html=True)
+    st.markdown(render_macro_banner_html(macro_data), unsafe_allow_html=True)
   st.markdown(
     f'<div style="background:{regime_info["bg"]}; border:1px solid {regime_info["border"]}; '
-    f'color:{regime_info["color"]}; padding:8px 14px; border-radius:8px; '
-    f'font-size:0.82rem; font-weight:600; margin-bottom:16px;">{regime_info["label"]}</div>',
+    f'color:{regime_info["color"]}; padding:6px 12px; border-radius:8px; '
+    f'font-size:0.80rem; font-weight:600; margin-bottom:10px;">{regime_info["label"]}</div>',
     unsafe_allow_html=True
   )
 
@@ -1706,16 +2708,17 @@ if st.session_state.inspect_symbol is not None:
   with c_ctrl:
     st.markdown("### Chart Timeframe")
     chart_period = st.selectbox(
-      "History Interval",
-      ["6mo", "1y", "2y", "3y", "5y", "10y", "max"],
-      index=4,
+      "Visible Window",
+      ["3mo", "6mo", "9mo", "1y", "2y", "3y", "5y", "max"],
+      index=2,
       format_func=lambda x: {
+        "3mo": "3 Months (Zoomed In)",
         "6mo": "6 Months",
+        "9mo": "9 Months (TradingView Default)",
         "1y": "1 Year",
         "2y": "2 Years",
         "3y": "3 Years",
-        "5y": "5 Years (Default)",
-        "10y": "10 Years",
+        "5y": "5 Years",
         "max": "All-Time (Max)"
       }[x]
     )
@@ -1727,20 +2730,36 @@ if st.session_state.inspect_symbol is not None:
       horizontal=True
     )
     st.markdown("### Chart Overlays")
-    show_tct_lines = st.checkbox("Target / Buy / Stop Lines", value=True)
+    show_rr_box = st.checkbox("TradingView Risk/Reward Box", value=True)
+    show_trendline = st.checkbox("Auto Swing Trendline (Blue)", value=True)
+    show_tct_lines = st.checkbox("Full-Width Target / Buy / Stop Lines", value=False)
     show_ema20 = st.checkbox("EMA 20 (Gold)", value=True)
     show_ema50 = st.checkbox("EMA 50 (Green)", value=True)
     show_ma150 = st.checkbox("150 Moving Average (Teal)", value=True)
     ma150_type = st.radio("150 MA Mode", ["SMA 150", "EMA 150"], index=0, horizontal=True, label_visibility="collapsed")
     show_ema200 = st.checkbox("EMA 200 (Purple)", value=False)
     show_bb = st.checkbox("Bollinger Bands (20, 2)", value=False)
-  d = fetch_single_ticker_data(sym, account_size=settings["account_size"], period=chart_period, interval=chart_bar_interval)
+  fetch_period = "5y" if chart_period in ("3mo", "6mo", "9mo", "1y", "2y", "3y", "5y") else "max"
+  d = fetch_single_ticker_data(sym, account_size=settings["account_size"], period=fetch_period, interval=chart_bar_interval)
   if d is not None:
-    df_hist = d["History"]
+    df_hist = d["History"].copy()
     if "EMA150" not in df_hist.columns:
       df_hist["EMA150"] = df_hist["Close"].ewm(span=150, adjust=False).mean()
     if "SMA150" not in df_hist.columns:
       df_hist["SMA150"] = df_hist["Close"].rolling(150, min_periods=1).mean()
+    last_dt_full = pd.to_datetime(df_hist.index[-1])
+    window_days_map = {
+      "3mo": 92, "6mo": 183, "9mo": 275, "1y": 366,
+      "2y": 731, "3y": 1096, "5y": 1826
+    }
+    if chart_period in window_days_map:
+      cutoff_dt = last_dt_full - pd.Timedelta(days=window_days_map[chart_period])
+      df_view = df_hist[pd.to_datetime(df_hist.index) >= cutoff_dt].copy()
+      if len(df_view) < 15:
+        df_view = df_hist.tail(min(len(df_hist), 60)).copy()
+    else:
+      df_view = df_hist.copy()
+
     raw_mcap = funds.get("Market Cap")
     mcap_text = f"${raw_mcap/1e9:.1f}B" if isinstance(raw_mcap, (int, float)) and raw_mcap > 0 else "N/A"
     ma150_val = float(df_hist["SMA150"].iloc[-1]) if ma150_type == "SMA 150" else float(df_hist["EMA150"].iloc[-1])
@@ -1776,6 +2795,7 @@ if st.session_state.inspect_symbol is not None:
       st.markdown(f"**Profit Target:** `${d['Target_Price']:,.2f}` (+{d['Target_Pct']:.1f}%)")
       st.markdown(f"**Stop-Loss:** `${d['Stop_Price']:,.2f}` ({d['Stop_Pct']:.1f}%)")
       st.markdown(f"**Reward/Risk:** `{d['R_Multiple']:.2f}R` ({'Pass ≥2R' if d['TCT_2R_Pass'] else 'Below 2R'})")
+      st.markdown(f"**Potential Upside:** `{d.get('Potential_RR', d['R_Multiple']):.2f}R` (`+${d.get('Pot_Reward', 0.0):,.2f}` / `-${d.get('Pot_Risk', 0.0):,.2f}`)")
       st.markdown(f"**Suggested Shares:** `{d['Shares_05Pct']} shares` (${d['Pos_Value']:,.0f})")
       st.markdown(f"**{ma150_type}:** `${ma150_val:,.2f}`")
       st.markdown(f"**RSI(14) / RSI(2):** `{d['RSI']:.1f}` / `{d['RSI2']:.0f}`")
@@ -1787,6 +2807,13 @@ if st.session_state.inspect_symbol is not None:
       st.markdown(f"**52W High / Low:** `{w52_text}`")
       st.markdown(f"**History High / Low:** `{hist_hl_text}`")
       st.markdown(f"**Earnings Day:** `{earn_text}`")
+      if st.button(f"+ Send {sym} to Options Radar", use_container_width=True, key=f"dos_opt_{sym}"):
+        if "Options Radar" not in watchlists:
+          watchlists["Options Radar"] = []
+        if sym not in watchlists["Options Radar"]:
+          watchlists["Options Radar"].insert(0, sym)
+          sync_file_to_github(watchlists, DATA_FILE)
+        st.success(f"Added {sym} to Options Radar!")
     with c_plot:
       f1, f2, f3, f4, f5, f6 = st.columns(6)
       f1.metric("Price", f"${d['Price']:,.2f}", f"{'+' if d['Change']>=0 else ''}{d['Change_Pct']:.2f}%")
@@ -1794,49 +2821,167 @@ if st.session_state.inspect_symbol is not None:
       f3.metric("Buy Trigger (BOS)", f"${d['BOS_Level']:,.2f}")
       f4.metric("Take Profit Target", f"${d['Target_Price']:,.2f}", f"+{d['Target_Pct']:.1f}%")
       f5.metric("Safety Stop-Loss", f"${d['Stop_Price']:,.2f}", f"{d['Stop_Pct']:.1f}%", delta_color="inverse")
-      f6.metric("0.5% Risk Size", f"{d['Shares_05Pct']} shs", f"{d['R_Multiple']:.1f}R Reward/Risk")
-      fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.03, row_heights=[0.64, 0.18, 0.18])
-      fig.add_trace(go.Candlestick(x=df_hist.index, open=df_hist['Open'], high=df_hist['High'], low=df_hist['Low'], close=df_hist['Close'], name="Candles"), row=1, col=1)
-      if show_ema20:
-        fig.add_trace(go.Scatter(x=df_hist.index, y=df_hist['EMA20'], line=dict(color="#d4af37", width=1.5), name="EMA 20"), row=1, col=1)
-      if show_ema50:
-        fig.add_trace(go.Scatter(x=df_hist.index, y=df_hist['EMA50'], line=dict(color="#15803d", width=1.5), name="EMA 50"), row=1, col=1)
-      if show_ma150:
-        col_150 = "SMA150" if ma150_type == "SMA 150" else "EMA150"
-        fig.add_trace(go.Scatter(x=df_hist.index, y=df_hist[col_150], line=dict(color="#0284c7", width=2.0), name=ma150_type), row=1, col=1)
-      if show_ema200:
-        fig.add_trace(go.Scatter(x=df_hist.index, y=df_hist['EMA200'], line=dict(color="#7c3aed", width=1.5), name="EMA 200"), row=1, col=1)
-      if show_bb:
-        fig.add_trace(go.Scatter(x=df_hist.index, y=df_hist['BB_Upper'], line=dict(color="#94a3b8", width=1, dash="dot"), name="BB Upper"), row=1, col=1)
-        fig.add_trace(go.Scatter(x=df_hist.index, y=df_hist['BB_Lower'], line=dict(color="#94a3b8", width=1, dash="dot"), name="BB Lower"), row=1, col=1)
-      if show_tct_lines:
-        fig.add_hline(y=d["Target_Price"], line_dash="dash", line_color="#15803d", line_width=1.8, annotation_text=f"TAKE PROFIT TARGET: ${d['Target_Price']:,.2f} (+{d['Target_Pct']:.1f}%)", annotation_position="top left", row=1, col=1)
-        fig.add_hline(y=d["BOS_Level"], line_dash="dot", line_color="#2563eb", line_width=1.6, annotation_text=f"BUY TRIGGER: ${d['BOS_Level']:,.2f}", annotation_position="bottom left", row=1, col=1)
-        fig.add_hline(y=d["Stop_Price"], line_dash="dash", line_color="#b91c1c", line_width=1.8, annotation_text=f"STOP-LOSS (EXIT): ${d['Stop_Price']:,.2f} ({d['Stop_Pct']:.1f}%)", annotation_position="bottom right", row=1, col=1)
-      vol_colors = ['#15803d' if c >= o else '#b91c1c' for c, o in zip(df_hist['Close'], df_hist['Open'])]
-      fig.add_trace(go.Bar(x=df_hist.index, y=df_hist['Volume'], marker_color=vol_colors, name="Volume"), row=2, col=1)
-      fig.add_trace(go.Scatter(x=df_hist.index, y=df_hist['MACD'], line=dict(color="#2563eb", width=1.2), name="MACD"), row=3, col=1)
-      fig.add_trace(go.Scatter(x=df_hist.index, y=df_hist['MACD_Signal'], line=dict(color="#ea580c", width=1.2), name="Signal"), row=3, col=1)
-      fig.add_trace(go.Bar(x=df_hist.index, y=df_hist['MACD_Hist'], marker_color="#cbd5e1", name="Histogram"), row=3, col=1)
-      fig.update_xaxes(
-        rangeselector=dict(
-          buttons=list([
-            dict(count=3, label="3M", step="month", stepmode="backward"),
-            dict(count=6, label="6M", step="month", stepmode="backward"),
-            dict(count=1, label="YTD", step="year", stepmode="todate"),
-            dict(count=1, label="1Y", step="year", stepmode="backward"),
-            dict(count=2, label="2Y", step="year", stepmode="backward"),
-            dict(count=3, label="3Y", step="year", stepmode="backward"),
-            dict(count=5, label="5Y", step="year", stepmode="backward"),
-            dict(step="all", label="MAX")
-          ]),
-          bgcolor="#f4efe6",
-          activecolor="#c5a059",
-          font=dict(size=11)
+      f6.metric("0.5% Risk Size", f"{d['Shares_05Pct']} shs", f"{d.get('Potential_RR', d['R_Multiple']):.2f}R Potential")
+      fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.03, row_heights=[0.66, 0.17, 0.17])
+      fig.add_trace(
+        go.Candlestick(
+          x=df_view.index, open=df_view['Open'], high=df_view['High'],
+          low=df_view['Low'], close=df_view['Close'],
+          increasing_line_color="#089981", increasing_fillcolor="#089981",
+          decreasing_line_color="#f23645", decreasing_fillcolor="#f23645",
+          name="Candles"
         ),
         row=1, col=1
       )
-      fig.update_layout(height=680, margin=dict(l=0, r=0, t=30, b=0), paper_bgcolor="white", plot_bgcolor="white", xaxis_rangeslider_visible=False)
+      if show_ema20:
+        fig.add_trace(go.Scatter(x=df_view.index, y=df_view['EMA20'], line=dict(color="#d4af37", width=1.5), name="EMA 20"), row=1, col=1)
+      if show_ema50:
+        fig.add_trace(go.Scatter(x=df_view.index, y=df_view['EMA50'], line=dict(color="#15803d", width=1.6), name="EMA 50"), row=1, col=1)
+      if show_ma150:
+        col_150 = "SMA150" if ma150_type == "SMA 150" else "EMA150"
+        fig.add_trace(go.Scatter(x=df_view.index, y=df_view[col_150], line=dict(color="#0284c7", width=2.0), name=ma150_type), row=1, col=1)
+      if show_ema200:
+        fig.add_trace(go.Scatter(x=df_view.index, y=df_hist.loc[df_view.index, 'EMA200'], line=dict(color="#7c3aed", width=1.5), name="EMA 200"), row=1, col=1)
+      if show_bb:
+        fig.add_trace(go.Scatter(x=df_view.index, y=df_view['BB_Upper'], line=dict(color="#94a3b8", width=1, dash="dot"), name="BB Upper"), row=1, col=1)
+        fig.add_trace(go.Scatter(x=df_view.index, y=df_view['BB_Lower'], line=dict(color="#94a3b8", width=1, dash="dot"), name="BB Lower"), row=1, col=1)
+
+      first_dt = pd.to_datetime(df_view.index[0])
+      last_dt = pd.to_datetime(df_view.index[-1])
+      vis_span_days = max(30, int((last_dt - first_dt).total_seconds() / 86400.0))
+      step_days = 7 if chart_bar_interval == "1wk" else 1
+      box_span_days = max(step_days * 12, int(vis_span_days * 0.24))
+      box_start_dt = last_dt + pd.Timedelta(days=step_days * 2)
+      box_end_dt = box_start_dt + pd.Timedelta(days=box_span_days)
+
+      entry_px = float(d["BOS_Level"])
+      tgt_px = float(d["Target_Price"])
+      stp_px = float(d["Stop_Price"])
+      pot_rr_val = float(d.get("Potential_RR", d["R_Multiple"]))
+      pot_tgt_pct = ((tgt_px - entry_px) / entry_px * 100.0) if entry_px > 0 else d["Target_Pct"]
+      pot_stp_pct = ((stp_px - entry_px) / entry_px * 100.0) if entry_px > 0 else d["Stop_Pct"]
+
+      if show_rr_box:
+        # Unobstructed TradingView Green Profit Zone (Entry -> Target)
+        fig.add_shape(
+          type="rect",
+          x0=box_start_dt, x1=box_end_dt,
+          y0=entry_px, y1=tgt_px,
+          fillcolor="rgba(8, 153, 129, 0.20)",
+          line=dict(color="rgba(8, 153, 129, 0.65)", width=1.2),
+          layer="below",
+          row=1, col=1
+        )
+        # Unobstructed TradingView Red Stop-Loss Zone (Stop -> Entry)
+        fig.add_shape(
+          type="rect",
+          x0=box_start_dt, x1=box_end_dt,
+          y0=stp_px, y1=entry_px,
+          fillcolor="rgba(242, 54, 69, 0.22)",
+          line=dict(color="rgba(242, 54, 69, 0.65)", width=1.2),
+          layer="below",
+          row=1, col=1
+        )
+        # Clean Entry Divider Line across the Risk/Reward Box
+        fig.add_shape(
+          type="line",
+          x0=last_dt, x1=box_end_dt,
+          y0=entry_px, y1=entry_px,
+          line=dict(color="#475569", width=1.5, dash="dot"),
+          row=1, col=1
+        )
+        # Right-Edge Price & R/R Tags (Flush to the right of the box, leaving the box 100% clear)
+        fig.add_annotation(
+          x=box_end_dt, y=tgt_px,
+          xanchor="left", xshift=4,
+          text=f"<b>{tgt_px:,.2f} (+{pot_tgt_pct:.1f}%)</b>",
+          showarrow=False,
+          font=dict(size=11, color="#ffffff"),
+          bgcolor="#089981", bordercolor="#089981", borderwidth=1, borderpad=3,
+          row=1, col=1
+        )
+        fig.add_annotation(
+          x=box_end_dt, y=entry_px,
+          xanchor="left", xshift=4,
+          text=f"<b>{entry_px:,.2f} ({pot_rr_val:.2f}R)</b>",
+          showarrow=False,
+          font=dict(size=11, color="#ffffff"),
+          bgcolor="#334155", bordercolor="#334155", borderwidth=1, borderpad=3,
+          row=1, col=1
+        )
+        fig.add_annotation(
+          x=box_end_dt, y=stp_px,
+          xanchor="left", xshift=4,
+          text=f"<b>{stp_px:,.2f} ({pot_stp_pct:.1f}%)</b>",
+          showarrow=False,
+          font=dict(size=11, color="#ffffff"),
+          bgcolor="#f23645", bordercolor="#f23645", borderwidth=1, borderpad=3,
+          row=1, col=1
+        )
+
+      if show_trendline and len(df_view) >= 30:
+        try:
+          sub_w = df_view.iloc[-min(len(df_view), 140):]
+          h_vals = sub_w["High"].values.astype(float)
+          h_idx = sub_w.index
+          half_w = max(8, len(h_vals) // 2)
+          p1_pos = int(np.argmax(h_vals[:half_w]))
+          p2_pos = half_w + int(np.argmax(h_vals[half_w:]))
+          if p2_pos > p1_pos + 4:
+            x_p1, y_p1 = pd.to_datetime(h_idx[p1_pos]), float(h_vals[p1_pos])
+            x_p2, y_p2 = pd.to_datetime(h_idx[p2_pos]), float(h_vals[p2_pos])
+            days_12 = max(1.0, (x_p2 - x_p1).total_seconds() / 86400.0)
+            slope_per_day = (y_p2 - y_p1) / days_12
+            x_ext = box_start_dt + pd.Timedelta(days=int(box_span_days * 0.25))
+            y_ext = y_p2 + slope_per_day * ((x_ext - x_p2).total_seconds() / 86400.0)
+            fig.add_trace(
+              go.Scatter(
+                x=[x_p1, x_p2, x_ext],
+                y=[y_p1, y_p2, y_ext],
+                mode="lines",
+                line=dict(color="#2563eb", width=2.2),
+                name="Swing Trendline"
+              ),
+              row=1, col=1
+            )
+        except Exception:
+          pass
+
+      if show_tct_lines:
+        fig.add_hline(y=d["Target_Price"], line_dash="dash", line_color="#089981", line_width=1.6, annotation_text=f"TARGET: ${d['Target_Price']:,.2f}", annotation_position="top left", row=1, col=1)
+        fig.add_hline(y=d["BOS_Level"], line_dash="dot", line_color="#2563eb", line_width=1.5, annotation_text=f"TRIGGER: ${d['BOS_Level']:,.2f}", annotation_position="bottom left", row=1, col=1)
+        fig.add_hline(y=d["Stop_Price"], line_dash="dash", line_color="#f23645", line_width=1.6, annotation_text=f"STOP: ${d['Stop_Price']:,.2f}", annotation_position="bottom right", row=1, col=1)
+
+      vol_colors = ['#089981' if c >= o else '#f23645' for c, o in zip(df_view['Close'], df_view['Open'])]
+      fig.add_trace(go.Bar(x=df_view.index, y=df_view['Volume'], marker_color=vol_colors, name="Volume"), row=2, col=1)
+      fig.add_trace(go.Scatter(x=df_view.index, y=df_view['MACD'], line=dict(color="#2563eb", width=1.2), name="MACD"), row=3, col=1)
+      fig.add_trace(go.Scatter(x=df_view.index, y=df_view['MACD_Signal'], line=dict(color="#ea580c", width=1.2), name="Signal"), row=3, col=1)
+      fig.add_trace(go.Bar(x=df_view.index, y=df_view['MACD_Hist'], marker_color="#cbd5e1", name="Histogram"), row=3, col=1)
+
+      vis_low = float(df_view["Low"].min())
+      vis_high = float(df_view["High"].max())
+      if show_rr_box:
+        vis_low = min(vis_low, stp_px)
+        vis_high = max(vis_high, tgt_px)
+      y_span = max(vis_high - vis_low, vis_high * 0.05)
+      y_min_pad = max(0.0, vis_low - y_span * 0.06)
+      y_max_pad = vis_high + y_span * 0.08
+
+      x_right_limit = box_end_dt + pd.Timedelta(days=int(box_span_days * 0.55)) if show_rr_box else last_dt + pd.Timedelta(days=step_days * 6)
+      fig.update_xaxes(range=[first_dt, x_right_limit], row=1, col=1)
+      fig.update_xaxes(range=[first_dt, x_right_limit], row=2, col=1)
+      fig.update_xaxes(range=[first_dt, x_right_limit], row=3, col=1)
+      fig.update_yaxes(range=[y_min_pad, y_max_pad], side="right", row=1, col=1)
+      fig.update_yaxes(side="right", row=2, col=1)
+      fig.update_yaxes(side="right", row=3, col=1)
+      fig.update_layout(
+        height=700,
+        margin=dict(l=10, r=40, t=38, b=10),
+        paper_bgcolor="white",
+        plot_bgcolor="white",
+        xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, font=dict(size=11))
+      )
       st.plotly_chart(fig, use_container_width=True)
     st.markdown("### Verified Recent Headlines (Last 72 Hours)")
     sym_news = _fetch_rss_raw(f'"{sym}" stock when:3d', max_per_query=8, ticker_tag=sym, max_age_hours=settings["max_news_age_hours"])
@@ -1866,7 +3011,7 @@ TODAY'S STANDOUT SETUP · {best_pick['TCT_Action']} · {best_pick['TCT_Model']}
 </div>
 <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;">
 <div>
-<a href="?inspect={best_pick['Ticker']}" target="_self" class="hero-ticker-link">{best_pick['Ticker']}</a>
+<a href="{USER_QUERY_PREFIX}inspect={best_pick['Ticker']}" target="_self" class="hero-ticker-link">{best_pick['Ticker']}</a>
 <span style="font-size:1.25rem;color:#e2e8f0;margin-left:10px;font-weight:700;">${best_pick['Price']:,.2f}</span>
 <span style="color:{'#4ade80' if best_pick['Change'] >= 0 else '#f87171'};font-weight:700;margin-left:8px;">
 {arr_b}${abs(best_pick['Change']):.2f} ({best_pick['Change_Pct']:+.2f}%)
@@ -1911,7 +3056,7 @@ TODAY'S STANDOUT SETUP · {best_pick['TCT_Action']} · {best_pick['TCT_Model']}
 <div style="background:white;border:1px solid #e7e2d9;border-radius:8px;padding:10px 14px;margin-bottom:8px;">
 <div style="display:flex;justify-content:space-between;align-items:center;">
 <div>
-<a href="?inspect={r['Ticker']}" target="_self" class="ticker-link" style="font-size:1.05rem;">{r['Ticker']}</a>
+<a href="{USER_QUERY_PREFIX}inspect={r['Ticker']}" target="_self" class="ticker-link" style="font-size:1.05rem;">{r['Ticker']}</a>
 <span class="badge {r['TCT_Badge']}" style="margin-left:6px;font-size:0.62rem;">{r['TCT_Action']}</span>
 </div>
 <div style="text-align:right;">
@@ -1927,82 +3072,161 @@ TODAY'S STANDOUT SETUP · {best_pick['TCT_Action']} · {best_pick['TCT_Model']}
         )
   elif navigation == "Active Positions":
     render_active_positions_manager(key_prefix="nav_ap")
-  elif navigation == "AI Macro & Trade Co-Pilot":
-    render_ai_copilot_tab()
+  elif navigation == "Options":
+    render_options_cockpit_tab()
   elif navigation == "Live Real-Time Quotes":
-    st.markdown("""<style>.block-container { padding-top: 2.8rem !important; padding-bottom: 1rem !important; padding-left: 1.2rem !important; padding-right: 1.2rem !important; }</style>""", unsafe_allow_html=True)
+    st.markdown(
+      """<style>
+      .block-container { padding-top: 3.85rem !important; padding-bottom: 0.4rem !important; padding-left: 0.75rem !important; padding-right: 0.75rem !important; max-width: 100% !important; }
+      [data-testid="stVerticalBlock"] { gap: 0.28rem !important; }
+      .live-board-grid { gap: 10px !important; }
+      .live-quote-table { font-size: 1.16rem !important; }
+      .live-quote-table thead th { padding: 5px 6px !important; font-size: 0.84rem !important; }
+      .live-quote-table tbody tr { line-height: 1.24 !important; }
+      .live-quote-table td { padding: 4px 6px !important; }
+      .live-quote-table td:nth-child(1) { font-size: 0.96rem !important; }
+      .rt-sym-link { font-size: 1.20rem !important; }
+      </style>""",
+      unsafe_allow_html=True
+    )
+    PREPOST_OPTION = "Pre & Post Market (Active Portfolio)"
     folder_names = list(watchlists.keys())
-    folder_options = folder_names + ["All Watchlists Combined"]
-    ctrl1, ctrl2, ctrl3, ctrl4, ctrl5, ctrl6, ctrl7 = st.columns([1.8, 1.9, 1.9, 1.3, 1.3, 0.8, 1.1])
-    with ctrl1:
-      default_live_idx = folder_options.index(st.session_state.get("live_folder_sel")) if st.session_state.get("live_folder_sel") in folder_options else 0
-      selected_live_folder = st.selectbox("Watchlist", folder_options, index=default_live_idx, label_visibility="collapsed")
-      if selected_live_folder != st.session_state.get("live_folder_sel"):
-        st.session_state.live_folder_sel = selected_live_folder
-        persist_ui_state()
-    with ctrl2:
-      live_board_mode = st.selectbox("Board Mode", ["Custom Signal Board (Large Font)", "TradingView Streaming (Tick-by-Tick)"], index=0, label_visibility="collapsed")
-    with ctrl3:
-      live_sort = st.selectbox(
-        "Rank / Sort",
-        [
-          "Rank: My Saved Order",
-          "Rank: Action Signal (Buy First)",
-          "Rank: Day % Change (Gainers)",
-          "Rank: Day % Change (Losers)",
-          "Rank: Relative Strength vs S&P",
-          "Rank: Composite Score"
-        ],
-        index=1,
-        label_visibility="collapsed"
-      )
-    with ctrl4:
-      auto_refresh_choice = st.selectbox("Auto-Refresh Timer", ["Auto: Off", "Auto: 15s", "Auto: 30s", "Auto: 60s"], index=3, label_visibility="collapsed")
-    with ctrl5:
-      if selected_live_folder != "All Watchlists Combined" and selected_live_folder != "Active Positions":
-        lv_add_key = f"lv_qadd_{selected_live_folder}"
-        def _commit_lv_add():
-          raw_v = st.session_state.get(lv_add_key, "").upper().strip()
-          if raw_v:
-            added_any = False
-            for tk in [x.strip() for x in raw_v.replace(",", " ").split() if x.strip()]:
-              if tk not in watchlists[selected_live_folder]:
-                watchlists[selected_live_folder].append(tk)
-                added_any = True
-            if added_any:
-              sync_file_to_github(watchlists, DATA_FILE)
-              st.toast(f"Added {raw_v} to {selected_live_folder}")
-            st.session_state[lv_add_key] = ""
-        st.text_input(
-          "Quick Add Ticker",
-          placeholder=f"+ Add to {selected_live_folder}",
-          label_visibility="collapsed",
-          key=lv_add_key,
-          on_change=_commit_lv_add
+    other_folders = [f for f in folder_names if f != "Active Portfolio"]
+    folder_options = ["Active Portfolio", PREPOST_OPTION] + other_folders + ["All Watchlists Combined"]
+    sort_options = [
+      "Rank: My Saved Order",
+      "Rank: Action Signal (Buy First)",
+      "Rank: Day % Change (Gainers)",
+      "Rank: Day % Change (Losers)",
+      "Rank: Relative Strength vs S&P",
+      "Rank: Composite Score"
+    ]
+    refresh_options = ["Auto: Off", "Auto: 15s", "Auto: 30s", "Auto: 60s"]
+
+    cur_folder = st.session_state.get("live_folder_sel", "Active Portfolio")
+    if cur_folder not in folder_options:
+      cur_folder = "Active Portfolio"
+    cur_sort = st.session_state.get("live_sort_sel", "Rank: Action Signal (Buy First)")
+    if cur_sort not in sort_options:
+      cur_sort = "Rank: Action Signal (Buy First)"
+    cur_ref = st.session_state.get("live_refresh_sel", "Auto: 60s")
+    if cur_ref not in refresh_options:
+      cur_ref = "Auto: 60s"
+
+    # Compact Single Toolbar: [Controls Popover] | [Active View Summary] | [Refresh]
+    tb1, tb2, tb3 = st.columns([1.4, 7.6, 1.0])
+    with tb1:
+      with st.popover("Controls", use_container_width=True):
+        selected_live_folder = st.selectbox(
+          "Watchlist / View",
+          folder_options,
+          index=folder_options.index(cur_folder)
         )
-      else:
-        st.caption("All Combined Lists" if selected_live_folder == "All Watchlists Combined" else "Managed via Watchlist Tab")
-    with ctrl6:
+        if selected_live_folder != st.session_state.get("live_folder_sel"):
+          st.session_state.live_folder_sel = selected_live_folder
+          persist_ui_state()
+        live_sort = st.selectbox(
+          "Rank / Sort",
+          sort_options,
+          index=sort_options.index(cur_sort)
+        )
+        st.session_state.live_sort_sel = live_sort
+        auto_refresh_choice = st.selectbox(
+          "Auto-Refresh Timer",
+          refresh_options,
+          index=refresh_options.index(cur_ref)
+        )
+        st.session_state.live_refresh_sel = auto_refresh_choice
+        is_prepost_mode = (selected_live_folder == PREPOST_OPTION)
+        target_edit_folder = "Active Portfolio" if is_prepost_mode else selected_live_folder
+        if selected_live_folder not in ("All Watchlists Combined", "Active Positions"):
+          lv_add_key = f"lv_qadd_{target_edit_folder}"
+          def _commit_lv_add():
+            raw_v = st.session_state.get(lv_add_key, "").upper().strip()
+            if raw_v:
+              added_any = False
+              for tk in [x.strip() for x in raw_v.replace(",", " ").split() if x.strip()]:
+                if tk not in watchlists[target_edit_folder]:
+                  watchlists[target_edit_folder].append(tk)
+                  added_any = True
+              if added_any:
+                sync_file_to_github(watchlists, DATA_FILE)
+                st.toast(f"Added {raw_v} to {target_edit_folder}")
+              try:
+                st.session_state[lv_add_key] = ""
+              except Exception:
+                pass
+          st.text_input(
+            f"Quick Add to {target_edit_folder}",
+            placeholder="e.g. ANT, AVGO (Enter to add)",
+            key=lv_add_key,
+            on_change=_commit_lv_add
+          )
+          edit_mode_live = st.checkbox(
+            "Edit / Reorder Watchlist",
+            value=bool(st.session_state.get("live_edit_mode", False))
+          )
+          st.session_state.live_edit_mode = edit_mode_live
+        else:
+          edit_mode_live = False
+          st.session_state.live_edit_mode = False
+    with tb2:
+      mode_tag = "PRE/POST EXTENDED" if is_prepost_mode else "LIVE RTH"
+      st.markdown(
+        f'<div style="padding:5px 10px;background:#ffffff;border:1px solid #e7e2d9;border-radius:6px;'
+        f'font-size:0.86rem;color:#334155;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">'
+        f'<b style="color:#0f291e;">{selected_live_folder}</b> · '
+        f'<span style="color:#047857;font-weight:700;">{mode_tag}</span> · '
+        f'{live_sort} · {auto_refresh_choice}</div>',
+        unsafe_allow_html=True
+      )
+    with tb3:
       if st.button("Refresh", help="Refresh Quotes Now", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
-    with ctrl7:
-      if selected_live_folder != "Active Positions":
-        edit_mode_live = st.checkbox("Edit List", value=False)
-      else:
-        edit_mode_live = False
+
     if edit_mode_live:
-      render_watchlist_reorder_panel(selected_live_folder, key_prefix="lv")
+      render_watchlist_reorder_panel(target_edit_folder, key_prefix="lv")
     if selected_live_folder == "All Watchlists Combined":
       active_live_syms = get_all_monitored_tickers()
     elif selected_live_folder == "Active Positions":
       active_live_syms = [p["Ticker"] for p in positions]
+    elif is_prepost_mode:
+      active_live_syms = list(watchlists.get("Active Portfolio", []))
     else:
       active_live_syms = list(watchlists.get(selected_live_folder, []))
     run_every_sec = {"Auto: Off": None, "Auto: 15s": 15, "Auto: 30s": 30, "Auto: 60s": 60}.get(auto_refresh_choice)
     def render_live_watchboard_content():
-      bucket = int(time.time() // run_every_sec) if run_every_sec else int(time.time() // 120)
+      bucket = int(time.time() // run_every_sec) if run_every_sec else int(time.time() // 45)
+      live_macro = fetch_macro_banner_quotes(refresh_bucket=bucket)
+      if live_macro:
+        st.markdown(render_macro_banner_html(live_macro), unsafe_allow_html=True)
+
       live_records = fetch_batch_market_data(active_live_syms, account_size=settings["account_size"], refresh_bucket=bucket)
+      if is_prepost_mode:
+        ext_map = fetch_extended_hours_quotes(tuple(active_live_syms), refresh_bucket=bucket)
+        merged_records = {}
+        for s_ep in active_live_syms:
+          base_r = dict(live_records[s_ep]) if s_ep in live_records else None
+          ext_r = ext_map.get(s_ep)
+          if base_r is not None and ext_r is not None:
+            base_r["Price"] = ext_r["Price"]
+            base_r["Change"] = ext_r["Change"]
+            base_r["Change_Pct"] = ext_r["Change_Pct"]
+            base_r["Day_High"] = ext_r["Day_High"]
+            base_r["Day_Low"] = ext_r["Day_Low"]
+            base_r["Ext_Session"] = ext_r["Session"]
+            merged_records[s_ep] = base_r
+          elif base_r is not None:
+            base_r["Ext_Session"] = "RTH"
+            merged_records[s_ep] = base_r
+          elif ext_r is not None:
+            merged_records[s_ep] = {
+              "Ticker": s_ep, "Price": ext_r["Price"], "Change": ext_r["Change"], "Change_Pct": ext_r["Change_Pct"],
+              "Day_High": ext_r["Day_High"], "Day_Low": ext_r["Day_Low"], "TCT_Short_Sig": "🟡 New/Ext",
+              "TCT_Sig_Color": "#a16207", "TCT_Priority": 3, "Score": 50, "RS_Diff": 0.0, "Ext_Session": ext_r["Session"]
+            }
+        live_records = merged_records
       ordered_syms = [s for s in active_live_syms if s in live_records]
       missing_syms = [s for s in active_live_syms if s not in live_records]
       if live_sort == "Rank: Action Signal (Buy First)":
@@ -2054,8 +3278,8 @@ TODAY'S STANDOUT SETUP · {best_pick['TCT_Action']} · {best_pick['TCT_Model']}
             rows_html += (
               f'<tr>'
               f'<td>{rule_status}</td>'
-              f'<td><a href="?inspect={sym}" target="_self" class="rt-sym-link" title="Open Full Dossier">{sym}</a></td>'
-              f'<td style="font-weight:800;"><a href="?rt_chart={sym}" target="_self" class="rt-price-link" style="color:{"#15803d" if d["Change"]>=0 else "#b91c1c"};" title="Tap to open live streaming chart below">{arrow} ${price:,.2f}</a> <span style="font-size:0.75rem;font-weight:600;color:{"#15803d" if d["Change"]>=0 else "#b91c1c"};">({d["Change_Pct"]:+.2f}%)</span></td>'
+              f'<td><a href="{USER_QUERY_PREFIX}inspect={sym}" target="_self" class="rt-sym-link" title="Open Full Dossier">{sym}</a></td>'
+              f'<td style="font-weight:800;"><a href="{USER_QUERY_PREFIX}rt_chart={sym}" target="_self" class="rt-price-link" style="color:{"#15803d" if d["Change"]>=0 else "#b91c1c"};" title="Tap to open live streaming chart below">{arrow} ${price:,.2f}</a> <span style="font-size:0.75rem;font-weight:600;color:{"#15803d" if d["Change"]>=0 else "#b91c1c"};">({d["Change_Pct"]:+.2f}%)</span></td>'
               f'<td>${bp:,.2f} <span style="font-size:0.75rem;color:#71717a;">({shares} shs)</span></td>'
               f'<td style="color:{clr};font-weight:800;">{sign}${pnl:,.2f} ({sign}{pnl_pct:.2f}%)</td>'
               f'<td style="color:#b91c1c;font-weight:700;">${p["StopLoss"]:,.2f}</td>'
@@ -2071,7 +3295,7 @@ TODAY'S STANDOUT SETUP · {best_pick['TCT_Action']} · {best_pick['TCT_Model']}
           )
         else:
           st.info("No active positions tracked. Manage your positions in the Watchlist tab.")
-      elif live_board_mode.startswith("Custom Signal Board"):
+      else:
         def build_half_table_html(sym_slice):
           rows_html = ""
           for sym in sym_slice:
@@ -2085,14 +3309,16 @@ TODAY'S STANDOUT SETUP · {best_pick['TCT_Action']} · {best_pick['TCT_Model']}
             rows_html += (
               f'<tr>'
               f'<td style="color:{sig_clr};font-weight:800;">{short_sig}</td>'
-              f'<td><a href="?inspect={sym}" target="_self" class="rt-sym-link" title="Open Full Dossier">{sym}</a></td>'
-              f'<td style="font-weight:800;color:{color};"><a href="?rt_chart={sym}" target="_self" class="rt-price-link" style="color:{color};" title="Tap to open live streaming chart below">{arrow} {d["Price"]:,.2f}</a></td>'
+              f'<td><a href="{USER_QUERY_PREFIX}inspect={sym}" target="_self" class="rt-sym-link" title="Open Full Dossier">{sym}</a></td>'
+              f'<td style="font-weight:800;color:{color};"><a href="{USER_QUERY_PREFIX}rt_chart={sym}" target="_self" class="rt-price-link" style="color:{color};" title="Tap to open live streaming chart below">{arrow} {d["Price"]:,.2f}</a></td>'
               f'<td style="color:{color};font-weight:700;">{sign}{abs(chg):.2f} ({pct:+.2f}%)</td>'
               f'<td style="color:#15803d;font-weight:600;">{d["Day_High"]:,.2f}</td>'
               f'<td style="color:#b91c1c;font-weight:600;">{d["Day_Low"]:,.2f}</td>'
               f'</tr>'
             )
-          return f'<table class="live-quote-table"><thead><tr><th>Signal</th><th>Symbol</th><th>Price</th><th>Day Chg ($ / %)</th><th>High</th><th>Low</th></tr></thead><tbody>{rows_html}</tbody></table>'
+          px_hdr = "Pre/Post Price" if is_prepost_mode else "Price"
+          chg_hdr = "Ext Chg ($ / %)" if is_prepost_mode else "Day Chg ($ / %)"
+          return f'<table class="live-quote-table"><thead><tr><th>Signal</th><th>Symbol</th><th>{px_hdr}</th><th>{chg_hdr}</th><th>High</th><th>Low</th></tr></thead><tbody>{rows_html}</tbody></table>'
         if ordered_syms:
           mid = (len(ordered_syms) + 1) // 2
           left_table_html = build_half_table_html(ordered_syms[:mid])
@@ -2102,62 +3328,6 @@ TODAY'S STANDOUT SETUP · {best_pick['TCT_Action']} · {best_pick['TCT_Model']}
           st.caption(f"🔥 Momentum · 📈 Stage 2 HL · 🟢 Buy Now · 🎯 Swing Buy · 🔔 150MA Radar · 🪃 Oversold · 📐 TCT Box · 🔵 Uptrend  |  **Tap Symbol** for Full Dossier · **Tap Price** for Bottom Live Chart  |  *{timer_status} · Last updated: {datetime.now().strftime('%H:%M:%S')}*")
         else:
           st.info("No symbols found in this watchlist.")
-      else:
-        tv_all_syms = ordered_syms + missing_syms
-        if tv_all_syms:
-          tape_symbols = [
-            {"proName": "FOREXCOM:SPXUSD", "title": "S&P 500"},
-            {"proName": "FOREXCOM:NSXUSD", "title": "Nasdaq 100"},
-            {"proName": "BITSTAMP:BTCUSD", "title": "Bitcoin"}
-          ] + [{"proName": s, "title": s} for s in tv_all_syms[:25]]
-          components.html(f"""
-<div class="tradingview-widget-container">
-<div class="tradingview-widget-container__widget"></div>
-<script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-ticker-tape.js" async>
-{{
-"symbols": {json.dumps(tape_symbols)},
-"showSymbolLogo": true,
-"isTransparent": false,
-"displayMode": "regular",
-"colorTheme": "light",
-"locale": "en"
-}}
-</script>
-</div>
-""", height=120)
-          st.markdown("<div style='margin-top:24px;'></div>", unsafe_allow_html=True)
-          mid = (len(tv_all_syms) + 1) // 2
-          l_tv = [{"name": s, "displayName": f"{live_records[s]['TCT_Dot']} {s}" if s in live_records else s} for s in tv_all_syms[:mid]]
-          r_tv = [{"name": s, "displayName": f"{live_records[s]['TCT_Dot']} {s}" if s in live_records else s} for s in tv_all_syms[mid:]]
-          wh = max(460, min(820, mid * 38 + 100))
-          tc1, tc2 = st.columns(2)
-          g1_json = json.dumps([{"name": f"{selected_live_folder} (Col 1)", "symbols": l_tv}])
-          g2_json = json.dumps([{"name": f"{selected_live_folder} (Col 2)", "symbols": r_tv}])
-          with tc1:
-            components.html(
-              f'<div class="tradingview-widget-container">'
-              f'<div class="tradingview-widget-container__widget"></div>'
-              f'<script type="text/javascript" '
-              f'src="https://s3.tradingview.com/external-embedding/embed-widget-market-quotes.js" async>'
-              f'{{"width": "100%", "height": {wh}, "symbolsGroups": {g1_json}, '
-              f'"showSymbolLogo": true, "colorTheme": "light", "locale": "en"}}'
-              f'</script></div>',
-              height=wh + 16
-            )
-          with tc2:
-            if r_tv:
-              components.html(
-                f'<div class="tradingview-widget-container">'
-                f'<div class="tradingview-widget-container__widget"></div>'
-                f'<script type="text/javascript" '
-                f'src="https://s3.tradingview.com/external-embedding/embed-widget-market-quotes.js" async>'
-                f'{{"width": "100%", "height": {wh}, "symbolsGroups": {g2_json}, '
-                f'"showSymbolLogo": true, "colorTheme": "light", "locale": "en"}}'
-                f'</script></div>',
-                height=wh + 16
-              )
-          pills_b = "".join([f'<a href="?rt_chart={s}" target="_self" class="pill" title="Open Bottom Live Chart">{live_records[s]["TCT_Dot"] if s in live_records else "📈"} {s}</a>' for s in tv_all_syms])
-          st.markdown(f"<div style='margin-top:4px;'><b>Tap any symbol to open Bottom Live Chart:</b><br>{pills_b}</div>", unsafe_allow_html=True)
     if run_every_sec and hasattr(st, "fragment"):
       @st.fragment(run_every=run_every_sec)
       def _auto_refresh_fragment():
@@ -2314,7 +3484,7 @@ new TradingView.widget({{
         with c1:
           st.markdown(
             f"""
-<div><a href="?inspect={m['Ticker']}" target="_self" class="ticker-link">{m['Ticker']}</a>
+<div><a href="{USER_QUERY_PREFIX}inspect={m['Ticker']}" target="_self" class="ticker-link">{m['Ticker']}</a>
 <span class="badge {m['TCT_Badge']}">{m['TCT_Action']}</span></div>
 <div style="font-size:0.85rem;color:#71717a;margin-top:3px;">
 ${m['Price']:,.2f} · <span style="color:{'#15803d' if m['Change']>=0 else '#b91c1c'};font-weight:700;">
@@ -2335,11 +3505,18 @@ ${m['Price']:,.2f} · <span style="color:{'#15803d' if m['Change']>=0 else '#b91
         with c3:
           st.plotly_chart(render_sparkline(m["Sparkline"], m["Change"] >= 0), use_container_width=False)
         with c4:
-          if st.button("Add", key=f"add_sc_{m['Ticker']}"):
+          if st.button("Add", use_container_width=True, key=f"add_sc_{m['Ticker']}"):
             if m["Ticker"] not in watchlists[target_add_folder]:
               watchlists[target_add_folder].append(m["Ticker"])
               sync_file_to_github(watchlists, DATA_FILE)
               st.success("Synced!")
+          if st.button("+ Options", use_container_width=True, key=f"opt_sc_{m['Ticker']}"):
+            if "Options Radar" not in watchlists:
+              watchlists["Options Radar"] = []
+            if m["Ticker"] not in watchlists["Options Radar"]:
+              watchlists["Options Radar"].insert(0, m["Ticker"])
+              sync_file_to_github(watchlists, DATA_FILE)
+            st.toast(f"Added {m['Ticker']} to Options Radar!")
   elif navigation == "Watchlist":
     st.markdown("<h1>Watchlists & Multi-Playbook Action Tickets</h1>", unsafe_allow_html=True)
     wl_keys = list(watchlists.keys())
@@ -2367,7 +3544,10 @@ ${m['Price']:,.2f} · <span style="color:{'#15803d' if m['Change']>=0 else '#b91
             if added_any:
               sync_file_to_github(watchlists, DATA_FILE)
               st.toast(f"Added {raw_s} to {folder}")
-            st.session_state[wl_in_key] = ""
+            try:
+              st.session_state[wl_in_key] = ""
+            except Exception:
+              pass
         c_in.text_input(
           "Add symbol to folder",
           placeholder=f"Add to {folder} (e.g. AVGO)",
@@ -2375,9 +3555,12 @@ ${m['Price']:,.2f} · <span style="color:{'#15803d' if m['Change']>=0 else '#b91
           key=wl_in_key,
           on_change=_commit_wl_add
         )
-        if c_btn.button("+ Add", use_container_width=True):
-          _commit_wl_add()
-          st.rerun()
+        c_btn.button(
+          "+ Add",
+          use_container_width=True,
+          key=f"wl_add_btn_{folder}",
+          on_click=_commit_wl_add
+        )
       with col_sort:
         sort_by = st.selectbox(
           "Sort By",
@@ -2415,7 +3598,7 @@ ${m['Price']:,.2f} · <span style="color:{'#15803d' if m['Change']>=0 else '#b91
         st.session_state.wl_preset_filter = "CUT150"; persist_ui_state(); st.rerun()
       if wf8.button("Show All", use_container_width=True, type="primary" if st.session_state.wl_preset_filter == "ALL" else "secondary"):
         st.session_state.wl_preset_filter = "ALL"; persist_ui_state(); st.rerun()
-      pills_html = "".join([f'<a href="?inspect={s}" target="_self" class="pill">{i+1}. {s}</a>' for i, s in enumerate(symbols)])
+      pills_html = "".join([f'<a href="{USER_QUERY_PREFIX}inspect={s}" target="_self" class="pill">{i+1}. {s}</a>' for i, s in enumerate(symbols)])
       st.markdown(f"<div style='margin:8px 0;'>{pills_html}</div>", unsafe_allow_html=True)
       st.markdown("---")
       data_dict = fetch_batch_market_data(symbols, account_size=settings["account_size"])
@@ -2465,7 +3648,7 @@ ${m['Price']:,.2f} · <span style="color:{'#15803d' if m['Change']>=0 else '#b91
           st.markdown(
             f'<div class="stock-card">'
             f'<div style="display:flex;justify-content:space-between;align-items:flex-start;">'
-            f'<div><a href="?inspect={d["Ticker"]}" target="_self" class="ticker-link">{d["Ticker"]}</a>'
+            f'<div><a href="{USER_QUERY_PREFIX}inspect={d["Ticker"]}" target="_self" class="ticker-link">{d["Ticker"]}</a>'
             f'<span class="badge {d["TCT_Badge"]}" style="margin-left:8px;">{d["TCT_Action"]}</span>'
             f'{rs_html}{earn_html}'
             f'<div style="font-size:1.35rem;font-weight:700;margin-top:6px;">'
@@ -2496,11 +3679,19 @@ ${m['Price']:,.2f} · <span style="color:{'#15803d' if m['Change']>=0 else '#b91
             f'"{d["TCT_Explain"]}"</div></div>',
             unsafe_allow_html=True
           )
+          if folder != "Options Radar":
+            if st.button(f"+ Add {sym} to Options Radar", key=f"wl_to_opt_{folder}_{sym}"):
+              if "Options Radar" not in watchlists:
+                watchlists["Options Radar"] = []
+              if sym not in watchlists["Options Radar"]:
+                watchlists["Options Radar"].insert(0, sym)
+                sync_file_to_github(watchlists, DATA_FILE)
+              st.toast(f"Sent {sym} to Options Radar!")
   elif navigation == "Precious Metals, Crypto & Currency":
     st.markdown("<h1>Precious Metals, Crypto & Currency</h1>", unsafe_allow_html=True)
     METALS_GROUP = {
-      "Gold Futures / Spot (USD/oz)": "GC=F",
-      "Silver Futures / Spot (USD/oz)": "SI=F",
+      "Gold Futures (USD/oz)": "GC=F",
+      "Silver Futures (USD/oz)": "SI=F",
       "Copper Futures (USD/lb)": "HG=F",
       "Platinum Futures (USD/oz)": "PL=F",
       "SPDR Gold Trust ETF (GLD)": "GLD",
@@ -2519,6 +3710,16 @@ ${m['Price']:,.2f} · <span style="color:{'#15803d' if m['Change']>=0 else '#b91
     }
     all_mcf_syms = list(METALS_GROUP.values()) + list(CRYPTO_GROUP.values()) + list(FX_GROUP.values())
     mcf_data = fetch_batch_market_data(all_mcf_syms, account_size=settings["account_size"])
+    direct_mcf = fetch_yf_direct_quotes_batch(tuple(all_mcf_syms), mode="regular", refresh_bucket=int(time.time() // 45))
+    for sym_m, q_m in direct_mcf.items():
+      if sym_m in mcf_data:
+        m_copy = dict(mcf_data[sym_m])
+        m_copy["Price"] = q_m["Price"]
+        m_copy["Change"] = q_m["Change"]
+        m_copy["Change_Pct"] = q_m["Change_Pct"]
+        m_copy["Day_High"] = q_m["Day_High"]
+        m_copy["Day_Low"] = q_m["Day_Low"]
+        mcf_data[sym_m] = m_copy
     def render_asset_group(group_dict):
       c1, c2 = st.columns(2)
       for idx, (title, sym) in enumerate(group_dict.items()):
@@ -2532,7 +3733,7 @@ ${m['Price']:,.2f} · <span style="color:{'#15803d' if m['Change']>=0 else '#b91
               f'<div style="font-size:0.76rem;color:#71717a;text-transform:uppercase;font-weight:700;">{title}</div>'
               f'<span class="badge {m["TCT_Badge"]}">{m["TCT_Action"]}</span></div>'
               f'<div style="display:flex;justify-content:space-between;align-items:baseline;margin-top:6px;">'
-              f'<div><a href="?inspect={sym}" target="_self" class="ticker-link">{sym}</a>'
+              f'<div><a href="{USER_QUERY_PREFIX}inspect={sym}" target="_self" class="ticker-link">{sym}</a>'
               f'<span style="font-size:1.45rem;font-weight:700;color:#0f291e;margin-left:10px;">${m["Price"]:,.{decimals}f}</span>'
               f'<span style="font-size:0.92rem;color:{"#15803d" if m["Change"]>=0 else "#b91c1c"}; font-weight: 700; margin-left: 6px;">'
               f'{arr_m}${abs(m["Change"]):.{decimals}f} ({m["Change_Pct"]:+.2f}%)</span></div>'
@@ -2605,6 +3806,7 @@ ${m['Price']:,.2f} · <span style="color:{'#15803d' if m['Change']>=0 else '#b91
         st.cache_data.clear()
         st.success(f"Settings saved! ({msg_s})")
 
+
     with s_col2:
       st.subheader("2. Personal Notification Channel Setup (ntfy / Telegram)")
       st.caption("Configure where your live buy triggers, stop-loss alerts, and daily briefings are delivered. Each user (?user=name) has their own isolated notification settings.")
@@ -2616,7 +3818,7 @@ ${m['Price']:,.2f} · <span style="color:{'#15803d' if m['Change']>=0 else '#b91
       ntfy_val = st.text_input(
         "ntfy Topic Name (Subscribe at https://ntfy.sh/your_topic)",
         value=str(settings.get("ntfy_topic", DEFAULT_NTFY_TOPIC)),
-        placeholder="e.g. 2026_USstockspicks or bran_stocks_alert"
+        placeholder="e.g. my_us_stocks_alert"
       )
       tg_c1, tg_c2 = st.columns(2)
       tg_tok_val = tg_c1.text_input(
@@ -2633,8 +3835,8 @@ ${m['Price']:,.2f} · <span style="color:{'#15803d' if m['Change']>=0 else '#b91
 
       with st.expander("How to set up your own ntfy Topic or Telegram Bot (30 Seconds)", expanded=False):
         st.markdown(
-          "- **Option A — ntfy (Easiest, No Account Needed):** Pick any unique topic name above (e.g. `bran_us_stocks`). "
-          "On your phone (ntfy app) or PC browser, open `https://ntfy.sh/bran_us_stocks` and click **Subscribe**.\n"
+          "- **Option A — ntfy (Easiest, No Account Needed):** Pick any unique topic name above (e.g. `my_us_stocks`). "
+          "On your phone (ntfy app) or PC browser, open `https://ntfy.sh/my_us_stocks` and click **Subscribe**.\n"
           "- **Option B — Telegram Bot:** In Telegram, message **@BotFather** and send `/newbot` to get a **Bot Token**. "
           "Then message **@userinfobot** (or your bot) to get your numeric **Chat ID**, paste both above, and click Save."
         )
