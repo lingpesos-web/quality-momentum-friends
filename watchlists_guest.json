@@ -1,0 +1,42 @@
+{
+  "Active Portfolio": [
+    "NVDA",
+    "MSFT",
+    "AAPL",
+    "AMZN",
+    "GOOGL",
+    "META",
+    "AVGO",
+    "AMD",
+    "PLTR",
+    "TSLA",
+    "ANT"
+  ],
+  "Opportunity Radar": [
+    "AVGO",
+    "AMD",
+    "PLTR",
+    "MU",
+    "NFLX",
+    "COST",
+    "WMT",
+    "LLY"
+  ],
+  "Options Radar": [
+    "NVDA",
+    "MSFT",
+    "AAPL",
+    "AMZN",
+    "META",
+    "AMD",
+    "PLTR",
+    "TSLA"
+  ],
+  "Special Case Stocks": [
+    "COIN",
+    "MSTR",
+    "GLD",
+    "SLV"
+  ],
+  "Active Positions": []
+}
